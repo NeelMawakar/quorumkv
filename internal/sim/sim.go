@@ -1,0 +1,284 @@
+// Package sim is a deterministic simulator for the consensus core.
+//
+// One seed decides every delay, drop, duplicate and fault, and time is a
+// counter that only advances when the simulator moves it, so a run can be
+// replayed exactly. Nothing here reads the wall clock, starts a goroutine or
+// iterates a map in an order that affects results.
+package sim
+
+import (
+	"container/heap"
+	"fmt"
+	"hash/fnv"
+	"math/rand/v2"
+	"sort"
+
+	"github.com/neelmawakar/quorumkv/internal/raft"
+)
+
+// Process is what the simulator drives. *raft.Node satisfies it.
+type Process interface {
+	Step(raft.Event) []raft.Action
+}
+
+// Factory builds a fresh process for a server. durable is what the server's
+// disk held when it (re)started: the zero value on first boot.
+type Factory func(id raft.ID, durable raft.PersistState) Process
+
+// Options configure the simulated environment. All delays are in ticks.
+type Options struct {
+	Seed     uint64
+	IDs      []raft.ID
+	New      Factory
+	MinDelay int     // network latency range, inclusive
+	MaxDelay int     // must be >= MinDelay
+	DropRate float64 // probability a message is lost
+	DupRate  float64 // probability a message is delivered twice
+}
+
+// Record is one line of the trace.
+type Record struct {
+	Time int64
+	Text string
+}
+
+type item struct {
+	at   int64
+	seq  uint64
+	to   raft.ID
+	msg  raft.Message
+	tick bool
+	gen  int // incarnation of the target when scheduled; stale items are dropped
+}
+
+type queue []item
+
+func (q queue) Len() int { return len(q) }
+func (q queue) Less(i, j int) bool {
+	if q[i].at != q[j].at {
+		return q[i].at < q[j].at
+	}
+	return q[i].seq < q[j].seq
+}
+func (q queue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+func (q *queue) Push(x any)   { *q = append(*q, x.(item)) }
+func (q *queue) Pop() any {
+	old := *q
+	it := old[len(old)-1]
+	*q = old[:len(old)-1]
+	return it
+}
+
+type server struct {
+	proc    Process
+	durable raft.PersistState // the simulated disk
+	up      bool
+	gen     int
+}
+
+// World is a simulated cluster plus its network.
+type World struct {
+	opt     Options
+	rng     *rand.Rand
+	now     int64
+	seq     uint64
+	q       queue
+	servers map[raft.ID]*server
+	ids     []raft.ID
+	group   map[raft.ID]int // partition group per server; same group = connected
+	trace   []Record
+	// Observe, if set, is called after every processed event (used for safety checks).
+	Observe func(w *World)
+}
+
+// NewWorld boots every server and schedules their first tick.
+func NewWorld(o Options) (*World, error) {
+	if o.New == nil || len(o.IDs) == 0 {
+		return nil, fmt.Errorf("sim: need a factory and at least one server")
+	}
+	if o.MinDelay < 1 || o.MaxDelay < o.MinDelay {
+		return nil, fmt.Errorf("sim: need 1 <= MinDelay <= MaxDelay, got %d..%d", o.MinDelay, o.MaxDelay)
+	}
+	if o.DropRate < 0 || o.DropRate > 1 || o.DupRate < 0 || o.DupRate > 1 {
+		return nil, fmt.Errorf("sim: rates must be in [0,1]")
+	}
+	w := &World{
+		opt:     o,
+		rng:     rand.New(rand.NewPCG(o.Seed, o.Seed^0x9e3779b97f4a7c15)),
+		servers: map[raft.ID]*server{},
+		group:   map[raft.ID]int{},
+		ids:     append([]raft.ID(nil), o.IDs...),
+	}
+	sort.Slice(w.ids, func(i, j int) bool { return w.ids[i] < w.ids[j] })
+	for _, id := range w.ids {
+		w.servers[id] = &server{proc: o.New(id, raft.PersistState{}), up: true}
+		w.schedule(item{at: 1, to: id, tick: true})
+	}
+	return w, nil
+}
+
+// Now is the current virtual time.
+func (w *World) Now() int64 { return w.now }
+
+// Process returns the live process of a server (nil if it is down).
+func (w *World) Process(id raft.ID) Process {
+	if s := w.servers[id]; s != nil && s.up {
+		return s.proc
+	}
+	return nil
+}
+
+// Durable returns what a server's disk holds.
+func (w *World) Durable(id raft.ID) raft.PersistState { return w.servers[id].durable }
+
+// IDs lists the servers in ascending order.
+func (w *World) IDs() []raft.ID { return append([]raft.ID(nil), w.ids...) }
+
+func (w *World) schedule(it item) {
+	w.seq++
+	it.seq = w.seq
+	if s := w.servers[it.to]; s != nil {
+		it.gen = s.gen
+	}
+	heap.Push(&w.q, it)
+}
+
+func (w *World) log(format string, a ...any) {
+	w.trace = append(w.trace, Record{w.now, fmt.Sprintf(format, a...)})
+}
+
+// Partition splits the servers into the given groups. Servers not listed form
+// their own group. Messages between groups are dropped at delivery time, so
+// messages already in flight when a partition starts are also lost.
+func (w *World) Partition(groups ...[]raft.ID) {
+	w.group = map[raft.ID]int{}
+	for g, ids := range groups {
+		for _, id := range ids {
+			w.group[id] = g + 1
+		}
+	}
+	for i, id := range w.ids {
+		if w.group[id] == 0 {
+			w.group[id] = len(groups) + 1 + i
+		}
+	}
+	w.log("partition %v", groups)
+}
+
+// Heal reconnects everyone.
+func (w *World) Heal() { w.group = map[raft.ID]int{}; w.log("heal") }
+
+func (w *World) connected(a, b raft.ID) bool { return w.group[a] == w.group[b] }
+
+// Crash stops a server. Its disk survives; in-flight messages to it are lost.
+func (w *World) Crash(id raft.ID) {
+	s := w.servers[id]
+	if !s.up {
+		return
+	}
+	s.up, s.proc = false, nil
+	s.gen++
+	w.log("crash %d", id)
+}
+
+// Restart boots a crashed server from its disk.
+func (w *World) Restart(id raft.ID) {
+	s := w.servers[id]
+	if s.up {
+		return
+	}
+	s.up, s.proc = true, w.opt.New(id, s.durable)
+	w.log("restart %d term=%d vote=%d", id, s.durable.Term, s.durable.VotedFor)
+	w.schedule(item{at: w.now + 1, to: id, tick: true})
+}
+
+// Step processes the next event. It reports false when nothing is scheduled.
+func (w *World) Step() bool { return w.step(1 << 62) }
+
+// step processes the next live event scheduled at or before limit.
+func (w *World) step(limit int64) bool {
+	for w.q.Len() > 0 && w.q[0].at <= limit {
+		it := heap.Pop(&w.q).(item)
+		s := w.servers[it.to]
+		if !s.up || it.gen != s.gen {
+			continue // target crashed after this was scheduled
+		}
+		w.now = it.at
+		var ev raft.Event
+		if it.tick {
+			ev = raft.Tick{}
+			w.schedule(item{at: w.now + 1, to: it.to, tick: true})
+		} else {
+			if !w.connected(it.msg.From, it.to) {
+				w.log("drop(partition) %s %d->%d", it.msg.Kind, it.msg.From, it.to)
+				continue
+			}
+			ev = raft.Recv{Msg: it.msg}
+			w.log("deliver %s %d->%d t=%d", it.msg.Kind, it.msg.From, it.to, it.msg.Term)
+		}
+		w.apply(it.to, s, s.proc.Step(ev))
+		if w.Observe != nil {
+			w.Observe(w)
+		}
+		return true
+	}
+	return false
+}
+
+func (w *World) apply(id raft.ID, s *server, acts []raft.Action) {
+	for _, a := range acts {
+		switch a := a.(type) {
+		case raft.PersistState:
+			s.durable = a
+		case raft.Send:
+			w.send(a.Msg)
+		}
+	}
+}
+
+func (w *World) send(m raft.Message) {
+	if w.servers[m.To] == nil {
+		w.log("drop(unknown) %s %d->%d", m.Kind, m.From, m.To)
+		return
+	}
+	copies := 1
+	if w.rng.Float64() < w.opt.DropRate {
+		w.log("drop(loss) %s %d->%d", m.Kind, m.From, m.To)
+		return
+	}
+	if w.rng.Float64() < w.opt.DupRate {
+		copies = 2
+	}
+	for i := 0; i < copies; i++ {
+		d := w.opt.MinDelay + w.rng.IntN(w.opt.MaxDelay-w.opt.MinDelay+1)
+		w.schedule(item{at: w.now + int64(d), to: m.To, msg: m})
+	}
+}
+
+// Inject delivers a message as if the network had carried it, after the usual
+// delay and faults. Tests and clients use it to start things.
+func (w *World) Inject(m raft.Message) { w.send(m) }
+
+// RunUntil steps until virtual time passes t or events run out.
+func (w *World) RunUntil(t int64) {
+	for w.step(t) {
+	}
+	if w.now < t {
+		w.now = t
+	}
+}
+
+// Rand exposes the seeded generator so fault schedules stay on the same seed.
+func (w *World) Rand() *rand.Rand { return w.rng }
+
+// Trace returns the recorded events.
+func (w *World) Trace() []Record { return w.trace }
+
+// Digest is a hash of the full trace: equal digests mean identical runs.
+func (w *World) Digest() uint64 {
+	h := fnv.New64a()
+	for _, r := range w.trace {
+		fmt.Fprintf(h, "%d %s\n", r.Time, r.Text)
+	}
+	return h.Sum64()
+}

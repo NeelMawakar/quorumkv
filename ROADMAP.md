@@ -5,7 +5,7 @@ Work goes in order. Each item ships with tests and documentation. The project is
 ## Version 1
 
 - [x] **Foundation.** Go module, CI with the race detector, and a consensus core that takes events in and returns actions, with no I/O.
-- [ ] **Simulator.** Virtual clock, network and disks driven by one seed, with exact replay.
+- [x] **Simulator.** Virtual clock, network and disks driven by one seed, with exact replay.
 - [ ] **Elections.** Leader election with pre-vote. At most one leader per term, checked under partitions.
 - [ ] **Replication.** Log replication and commitment, with Raft's safety properties checked after every simulated step.
 - [ ] **Durability.** Checksummed write-ahead log that recovers from torn writes and crashes at any point.

@@ -6,6 +6,9 @@ import "fmt"
 type Config struct {
 	ID    ID
 	Peers []ID // every server in the cluster, including this one
+
+	// Durable is the state read back from disk on restart (zero on first boot).
+	Durable PersistState
 }
 
 // Node is one Raft server's consensus state. It is not safe for concurrent
@@ -36,7 +39,7 @@ func New(cfg Config) (*Node, error) {
 	if !found {
 		return nil, fmt.Errorf("raft: peers must include the node itself (%d)", cfg.ID)
 	}
-	return &Node{cfg: cfg}, nil
+	return &Node{cfg: cfg, term: cfg.Durable.Term, votedFor: cfg.Durable.VotedFor}, nil
 }
 
 // Role, Term and VotedFor expose state for tests and for the simulator's checks.

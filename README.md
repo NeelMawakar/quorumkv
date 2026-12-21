@@ -2,7 +2,7 @@
 
 A distributed key-value database in Go that stays correct while its servers crash, stall and lose contact with each other. It implements the Raft consensus algorithm from scratch, and a simulator that tries to break it.
 
-**Status:** early. The consensus core skeleton (vote rules, pre-vote, log) exists; elections, replication and the simulator are next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** early. The consensus core skeleton (vote rules, pre-vote, log) exists; a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; elections and replication are next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -24,6 +24,10 @@ simulator: one seed -> virtual clock, network and disks -> crashes, partitions, 
 - **Visual replay:** a browser timeline shows elections, messages and crashes step by step.
 
 Stack: Go, with a small TypeScript replay viewer.
+
+## Simulator
+
+`internal/sim` runs a cluster on a virtual clock. One seed decides message delay, loss, duplication and the fault schedule; crashes keep a server's simulated disk (term and vote so far) and lose its in-flight messages; partitions drop messages between groups. Every event is traced, and `World.Digest()` hashes the trace: equal digests mean identical runs. The disk currently stores only the durable term and vote; torn writes and the write-ahead log arrive with the Durability item.
 
 ## Develop
 
