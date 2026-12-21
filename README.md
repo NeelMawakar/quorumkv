@@ -2,7 +2,7 @@
 
 A distributed key-value database in Go that stays correct while its servers crash, stall and lose contact with each other. It implements the Raft consensus algorithm from scratch, and a simulator that tries to break it.
 
-**Status:** designed, not built yet. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** early. The consensus core skeleton (vote rules, pre-vote, log) exists; elections, replication and the simulator are next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -24,3 +24,12 @@ simulator: one seed -> virtual clock, network and disks -> crashes, partitions, 
 - **Visual replay:** a browser timeline shows elections, messages and crashes step by step.
 
 Stack: Go, with a small TypeScript replay viewer.
+
+## Develop
+
+```
+go vet ./...
+go test -race -count=1 ./...
+```
+
+Needs Go 1.22 or newer. CI runs the same commands plus a `gofmt` check. Design choices are recorded in [docs/DECISIONS.md](docs/DECISIONS.md).
