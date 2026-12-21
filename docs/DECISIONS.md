@@ -14,3 +14,12 @@ Every tick and message is an item in a single priority queue; ties on time are b
 
 ## Simulator: faults decided at send time, partitions at delivery time
 Loss, duplication and delay are drawn from the seeded generator when a message is sent. Partitions are checked when a message would be delivered, so a partition also destroys messages already in flight, as a cut cable would. Crashes bump a per-server incarnation number so stale events for the old process are discarded rather than delivered to the restarted one.
+
+## Pre-vote before every election
+A server whose timer fires first asks peers whether they would vote, without changing its own term. Peers refuse while they have heard from a leader within their election timeout. A server cut off from the cluster therefore never inflates its term, and rejoining does not depose a healthy leader; a test that isolates a server for 500 ticks shows its term stays put (with pre-vote removed the same test sees the term climb to 39). Trade-off: one extra message round before a real election, so failover is slightly slower.
+
+## Randomness is injected, grants are counted per peer
+`Config.Rand` supplies the election-timeout jitter, so the core stays free of hidden randomness. Votes are kept in a set keyed by peer, so a duplicated reply cannot count twice.
+
+## Election safety is checked after every simulated step
+`sim.ElectionSafety` records the leader of each term as it appears and fails on a second one. Over 300 seeds with 10% loss, duplication, random partitions, crashes and restarts it holds, and every healed cluster ends with exactly one leader. To check the checker, I temporarily removed the one-vote-per-term rule (caught at seed 2) and removed pre-vote (caught by the isolation test); both changes were reverted.
