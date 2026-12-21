@@ -63,6 +63,8 @@ const (
 	MsgVoteReply
 	MsgPreVote
 	MsgPreVoteReply
+	MsgAppend // leader heartbeat; log entries are added by the replication item
+	MsgAppendReply
 )
 
 func (k Kind) String() string {
@@ -75,6 +77,10 @@ func (k Kind) String() string {
 		return "PreVote"
 	case MsgPreVoteReply:
 		return "PreVoteReply"
+	case MsgAppend:
+		return "Append"
+	case MsgAppendReply:
+		return "AppendReply"
 	}
 	return fmt.Sprintf("Kind(%d)", uint8(k))
 }

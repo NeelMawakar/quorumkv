@@ -2,7 +2,7 @@
 
 A distributed key-value database in Go that stays correct while its servers crash, stall and lose contact with each other. It implements the Raft consensus algorithm from scratch, and a simulator that tries to break it.
 
-**Status:** early. The consensus core skeleton (vote rules, pre-vote, log) exists; a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; elections and replication are next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote works under simulated faults; log replication is next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 

@@ -6,9 +6,11 @@ import (
 	"github.com/neelmawakar/quorumkv/internal/raft"
 )
 
+// raftFactory builds nodes whose election timers never fire, so tests drive
+// them by injected messages only. Election behaviour is tested in election_test.go.
 func raftFactory(peers []raft.ID) Factory {
 	return func(id raft.ID, d raft.PersistState) Process {
-		n, err := raft.New(raft.Config{ID: id, Peers: peers, Durable: d})
+		n, err := raft.New(raft.Config{ID: id, Peers: peers, Durable: d, ElectionTimeout: 1 << 30})
 		if err != nil {
 			panic(err)
 		}
