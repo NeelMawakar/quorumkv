@@ -22,4 +22,9 @@ A server whose timer fires first asks peers whether they would vote, without cha
 `Config.Rand` supplies the election-timeout jitter, so the core stays free of hidden randomness. Votes are kept in a set keyed by peer, so a duplicated reply cannot count twice.
 
 ## Election safety is checked after every simulated step
-`sim.ElectionSafety` records the leader of each term as it appears and fails on a second one. Over 300 seeds with 10% loss, duplication, random partitions, crashes and restarts it holds, and every healed cluster ends with exactly one leader. To check the checker, I temporarily removed the one-vote-per-term rule (caught at seed 2) and removed pre-vote (caught by the isolation test); both changes were reverted.
+`sim.ElectionSafety` records the leader of each term as it appears and fails on a second one. Over 300 seeds with 10% loss, 5% duplication, random partitions, crashes and restarts it holds, and every healed cluster ends with exactly one leader. To check the checker, I temporarily (one-off manual mutations, not reproducible from the repo) removed the one-vote-per-term rule (caught at seed 2) and removed pre-vote (caught by the isolation test); both changes were reverted.
+
+## Known limits (from review)
+- Pre-vote rejections carry the candidate's hypothetical term, not the voter's, so a stale pre-candidate learns of newer terms only from heartbeats or real votes. Liveness only; revisit with replication.
+- A follower keeps refusing pre-votes until its own timer fires, so failover after a leader crash can take up to about two timeouts. Not measured yet; the benchmark item will measure failover.
+- The simulator crashes only between steps, so persist-before-send ordering is guarded by unit tests, not by simulation. Crash-at-any-point arrives with the Durability item.

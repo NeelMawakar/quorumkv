@@ -172,3 +172,12 @@ func TestTimingConfigValidated(t *testing.T) {
 		}
 	}
 }
+
+func TestPreVoteReplyForWrongTermIgnored(t *testing.T) {
+	n, _ := New(Config{ID: 1, Peers: []ID{1, 2, 3}})
+	tickN(n, 10)
+	n.Step(Recv{Message{Kind: MsgPreVoteReply, From: 2, Term: 5, Granted: true}}) // not term+1
+	if n.Role() != PreCandidate {
+		t.Fatalf("reply for another term counted: %v", n.Role())
+	}
+}

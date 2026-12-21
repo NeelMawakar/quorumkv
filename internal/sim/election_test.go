@@ -163,3 +163,21 @@ func TestCheckerCatchesTwoLeadersInOneTerm(t *testing.T) {
 		t.Fatal("two leaders in term 1 went unnoticed")
 	}
 }
+
+func TestElectionRunsReplayExactly(t *testing.T) {
+	run := func() uint64 {
+		w, _ := cluster(t, 77, 5, 0.1)
+		w.RunUntil(100)
+		_, l := LeaderCount(w)
+		w.Crash(l)
+		w.Partition(w.IDs()[:2], w.IDs()[2:])
+		w.RunUntil(300)
+		w.Heal()
+		w.Restart(l)
+		w.RunUntil(500)
+		return w.Digest()
+	}
+	if a, b := run(), run(); a != b {
+		t.Fatal("election run is not reproducible from its seed")
+	}
+}
