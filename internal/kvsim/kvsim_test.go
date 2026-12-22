@@ -1,0 +1,104 @@
+package kvsim
+
+import (
+	"os"
+	"strconv"
+	"testing"
+	"time"
+)
+
+// seeds is how many random simulations each check runs. The default keeps
+// `go test -race` quick; QUORUMKV_SEEDS=2000 runs the big version.
+// Under the race detector (ten times slower) it runs a third as many.
+func seeds(def int) int {
+	if s := os.Getenv("QUORUMKV_SEEDS"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return n
+		}
+	}
+	if raceEnabled { // the simulator is single-threaded, so the race detector only slows it
+		def /= 3
+	}
+	if testing.Short() {
+		def /= 4
+	}
+	return max(def, 4)
+}
+
+func TestCorrectClusterIsLinearizable(t *testing.T) {
+	for _, faults := range []bool{false, true} {
+		n, dups, pending := seeds(100), 0, 0
+		start := time.Now()
+		for seed := 1; seed <= n; seed++ {
+			o := Run(Config{Seed: uint64(seed), Faults: faults})
+			if o.Failed() {
+				t.Fatalf("seed %d faults=%v: lin=%s safety=%v reply=%v state=%v unfinished=%d",
+					seed, faults, o.Lin, o.SafetyErr, o.ReplyErr, o.StateErr, o.Unfinished)
+			}
+			dups += o.Duplicates
+			for _, op := range o.History {
+				if op.Pending {
+					pending++
+				}
+			}
+		}
+		t.Logf("faults=%v: %d simulations linearizable (%d duplicate log entries suppressed, %d unanswered operations) in %v",
+			faults, n, dups, pending, time.Since(start).Round(time.Millisecond))
+		if faults && dups == 0 {
+			t.Fatal("no retry ever reached the log; the run is too gentle to test sessions")
+		}
+	}
+}
+
+func withSeed(c Config, seed int) Config { c.Seed = uint64(seed); return c }
+
+func TestRunsReplayExactly(t *testing.T) {
+	a := Run(Config{Seed: 17, Faults: true})
+	b := Run(Config{Seed: 17, Faults: true})
+	if a.TraceDigest != b.TraceDigest || len(a.History) != len(b.History) {
+		t.Fatal("same seed gave different runs")
+	}
+	for i := range a.History {
+		if a.History[i].Call != b.History[i].Call || a.History[i].Return != b.History[i].Return {
+			t.Fatalf("histories differ at %d", i)
+		}
+	}
+	if c := Run(Config{Seed: 18, Faults: true}); c.TraceDigest == a.TraceDigest {
+		t.Fatal("different seeds gave the same run")
+	}
+}
+
+// Each planted bug must be caught. For the bugs that break what clients see,
+// the linearizability check itself must find them, not merely some other
+// tripwire. NoSync breaks Raft's own guarantee, so the safety checker is the
+// one expected to fire; the table says what is required of which check.
+func TestPlantedBugsAreCaught(t *testing.T) {
+	for _, tc := range []struct {
+		cfg    Config
+		minLin float64 // share of runs whose history must be found not linearizable
+		minAny float64 // share of runs in which any check must fail
+	}{
+		{Config{Bug: NoSessions, Faults: true, RetryAfter: 3, Clients: 5, OpsPerClient: 30}, 0.1, 0.1},
+		{Config{Bug: LocalReads}, 0.5, 0.5},
+		{Config{Bug: EarlyAck, Faults: true, Intensity: 5, Keys: 1, OpsPerClient: 30}, 0.05, 0.05},
+		{Config{Bug: NoSync, Faults: true, Intensity: 5}, 0, 0.2},
+	} {
+		n, linCaught, anyCaught := seeds(60), 0, 0
+		for seed := 1; seed <= n; seed++ {
+			o := Run(withSeed(tc.cfg, seed))
+			if o.Lin.Truncated {
+				t.Fatalf("%v seed %d: the search gave up", tc.cfg.Bug, seed)
+			}
+			if !o.Lin.OK {
+				linCaught++
+			}
+			if o.Failed() {
+				anyCaught++
+			}
+		}
+		t.Logf("bug %-11v: not linearizable in %2d of %d runs; some check failed in %2d", tc.cfg.Bug, linCaught, n, anyCaught)
+		if float64(linCaught) < tc.minLin*float64(n) || float64(anyCaught) < tc.minAny*float64(n) || (tc.minAny > 0 && anyCaught == 0) {
+			t.Errorf("bug %v: caught too rarely", tc.cfg.Bug)
+		}
+	}
+}

@@ -1,0 +1,393 @@
+// Package kvsim runs a whole simulated cluster with the key-value store on
+// top and clients that retry, records what the clients saw as a history, and
+// checks that history for linearizability. A seed decides everything, so a
+// failing run replays exactly.
+//
+// It can also switch on deliberate bugs, to prove the checks notice them.
+package kvsim
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand/v2"
+
+	"github.com/neelmawakar/quorumkv/internal/kv"
+	"github.com/neelmawakar/quorumkv/internal/lin"
+	"github.com/neelmawakar/quorumkv/internal/raft"
+	"github.com/neelmawakar/quorumkv/internal/sim"
+)
+
+// Bug is a deliberate mistake.
+type Bug int
+
+const (
+	NoBug Bug = iota
+	// NoSessions: the state machine re-runs retried commands.
+	NoSessions
+	// LocalReads: a Get is answered from one server's current state without
+	// asking the log, so a lagging follower or a deposed leader can answer.
+	LocalReads
+	// EarlyAck: a Put is acknowledged as soon as a leader has taken it, before
+	// it is replicated, so a leader that then loses its place loses the write.
+	EarlyAck
+	// NoSync: servers acknowledge log entries before they are on disk (the
+	// simulator's own planted bug).
+	NoSync
+)
+
+func (b Bug) String() string {
+	return [...]string{"none", "no-sessions", "local-reads", "early-ack", "no-sync"}[b]
+}
+
+// Config describes one run. Zero fields take the default shown.
+type Config struct {
+	Seed         uint64
+	Servers      int  // 5
+	Clients      int  // 4
+	OpsPerClient int  // 12
+	Keys         int  // 2: few keys so operations overlap on the same key
+	Faults       bool // crashes, restarts, partitions and 10% loss until tick ChaosTicks
+	ChaosTicks   int  // 600
+	Intensity    int  // 1: multiplies how often faults strike
+	RetryAfter   int  // 10: ticks a client waits before resending
+	Bug          Bug
+}
+
+// Outcome is everything a run produced.
+type Outcome struct {
+	History     []lin.Op
+	Lin         lin.Result
+	SafetyErr   error // a Raft safety property failed (checked after every step)
+	ReplyErr    error // servers disagreed about a reply, or one command got two replies
+	StateErr    error // servers did not converge to the same state
+	Unfinished  int   // clients that did not complete all their operations
+	Duplicates  int   // log entries that repeated an already applied command
+	TraceDigest uint64
+}
+
+// Failed reports whether any check found a problem.
+func (o Outcome) Failed() bool {
+	return !o.Lin.OK || o.SafetyErr != nil || o.ReplyErr != nil || o.StateErr != nil || o.Unfinished > 0
+}
+
+type cmdKey [2]uint64
+
+type runner struct {
+	cfg      Config
+	w        *sim.World
+	safety   *sim.Safety
+	machines map[raft.ID]*kv.Machine
+	fed      map[raft.ID]int
+	replies  map[cmdKey]kv.Result
+	byIndex  map[raft.Index]kv.Applied
+	out      Outcome
+	stamp    int64
+}
+
+func (r *runner) tick() int64 { r.stamp++; return r.stamp }
+
+type client struct {
+	id      uint64
+	seq     uint64
+	done    int
+	cur     kv.Command
+	call    int64
+	sent    bool
+	sentAt  int64
+	pending bool
+	known   map[string][]byte // last value this client saw per key, to aim CAS
+}
+
+// Run executes one simulation.
+func Run(cfg Config) Outcome {
+	if cfg.Servers == 0 {
+		cfg.Servers = 5
+	}
+	if cfg.Clients == 0 {
+		cfg.Clients = 4
+	}
+	if cfg.OpsPerClient == 0 {
+		cfg.OpsPerClient = 12
+	}
+	if cfg.Keys == 0 {
+		cfg.Keys = 2
+	}
+	if cfg.Intensity == 0 {
+		cfg.Intensity = 1
+	}
+	if cfg.RetryAfter == 0 {
+		cfg.RetryAfter = 10
+	}
+	if cfg.ChaosTicks == 0 {
+		cfg.ChaosTicks = 600
+	}
+	var ids []raft.ID
+	for i := 1; i <= cfg.Servers; i++ {
+		ids = append(ids, raft.ID(i))
+	}
+	incarnation := map[raft.ID]uint64{}
+	factory := func(id raft.ID, d raft.Durable) sim.Process {
+		incarnation[id]++
+		rr := rand.New(rand.NewPCG(cfg.Seed^uint64(id)<<32, incarnation[id]))
+		n, err := raft.New(raft.Config{ID: id, Peers: ids, Durable: d, Rand: rr.IntN})
+		if err != nil {
+			panic(err)
+		}
+		return n
+	}
+	drop := 0.0
+	if cfg.Faults {
+		drop = 0.1
+	}
+	w, err := sim.NewWorld(sim.Options{Seed: cfg.Seed, IDs: ids, New: factory, MinDelay: 1, MaxDelay: 3,
+		DropRate: drop, DupRate: 0.05, NoSync: cfg.Bug == NoSync})
+	if err != nil {
+		panic(err)
+	}
+	r := &runner{cfg: cfg, w: w, safety: &sim.Safety{}, machines: map[raft.ID]*kv.Machine{}, fed: map[raft.ID]int{},
+		replies: map[cmdKey]kv.Result{}, byIndex: map[raft.Index]kv.Applied{}}
+	r.safety.Attach(w)
+	for _, id := range ids {
+		r.machines[id] = kv.New()
+		r.machines[id].NoSessions = cfg.Bug == NoSessions
+	}
+	rng := rand.New(rand.NewPCG(cfg.Seed, 0x5eed))
+	var clients []*client
+	for i := 1; i <= cfg.Clients; i++ {
+		clients = append(clients, &client{id: uint64(i), known: map[string][]byte{}})
+	}
+	finished := func() bool {
+		for _, c := range clients {
+			if c.done < cfg.OpsPerClient {
+				return false
+			}
+		}
+		return true
+	}
+	const maxTicks = 6000
+	for tick := 0; tick < maxTicks && !finished(); tick++ {
+		if tick == cfg.ChaosTicks && cfg.Faults {
+			w.Heal()
+			for _, id := range ids {
+				w.Restart(id)
+			}
+		}
+		if cfg.Faults && tick < cfg.ChaosTicks {
+			r.chaos(rng)
+		}
+		for _, c := range clients {
+			r.drive(c, rng)
+		}
+		w.RunUntil(w.Now() + 1)
+		r.pump()
+	}
+	w.Heal()
+	for _, id := range ids {
+		w.Restart(id)
+	}
+	w.RunUntil(w.Now() + 150)
+	r.pump()
+
+	for _, c := range clients {
+		if res, ok := r.replies[cmdKey{c.id, c.seq}]; ok && c.pending {
+			r.finish(c, res) // the reply arrived during the last catch-up
+		}
+		if c.done < cfg.OpsPerClient {
+			r.out.Unfinished++
+		}
+		if c.pending { // sent, never answered: it may or may not have happened
+			r.out.History = append(r.out.History, lin.Op{Client: c.id, Call: c.call, Pending: true, Input: c.cur})
+		}
+	}
+	r.out.SafetyErr = r.safety.Err
+	want := r.machines[ids[0]].Digest()
+	for _, id := range ids {
+		if r.machines[id].Digest() != want && r.out.StateErr == nil {
+			r.out.StateErr = fmt.Errorf("server %d state differs from server %d", id, ids[0])
+		}
+	}
+	r.out.Lin = lin.Check(Model, r.out.History)
+	r.out.TraceDigest = w.Digest()
+	return r.out
+}
+
+func (r *runner) chaos(rng *rand.Rand) {
+	ids := r.w.IDs()
+	switch x := rng.IntN(200 / r.cfg.Intensity); {
+	case x == 0:
+		victim := ids[rng.IntN(len(ids))]
+		if ls := r.leaders(); len(ls) > 0 && rng.IntN(2) == 0 {
+			victim = ls[rng.IntN(len(ls))] // half the crashes hit the leader: the interesting case
+		}
+		r.w.Crash(victim)
+	case x < 8:
+		r.w.Restart(ids[rng.IntN(len(ids))])
+	case x == 8:
+		rng.Shuffle(len(ids), func(i, j int) { ids[i], ids[j] = ids[j], ids[i] })
+		r.w.Partition(ids[:len(ids)/2], ids[len(ids)/2:])
+	case x == 9:
+		r.w.Heal()
+	}
+}
+
+func (r *runner) leaders() (out []raft.ID) {
+	for _, id := range r.w.IDs() {
+		if n, ok := r.w.Process(id).(*raft.Node); ok && n.Role() == raft.Leader {
+			out = append(out, id)
+		}
+	}
+	return
+}
+
+// drive moves one client along: finish its command if a reply is in, issue
+// the next one, or (re)send the current one.
+func (r *runner) drive(c *client, rng *rand.Rand) {
+	if c.done >= r.cfg.OpsPerClient {
+		return
+	}
+	if !c.pending {
+		c.seq++
+		c.cur = r.newCommand(c, rng)
+		c.call, c.pending, c.sent = r.tick(), true, false
+	}
+	if res, ok := r.replies[cmdKey{c.id, c.seq}]; ok {
+		r.finish(c, res)
+		return
+	}
+	if c.sent && r.w.Now()-c.sentAt < int64(r.cfg.RetryAfter) {
+		return
+	}
+	switch {
+	case r.cfg.Bug == LocalReads && c.cur.Op == kv.Get:
+		ids := r.w.IDs()
+		id := ids[rng.IntN(len(ids))]
+		if r.w.Process(id) == nil {
+			return
+		}
+		v, found := r.machines[id].Read(c.cur.Key)
+		r.finish(c, kv.Result{Found: found, Value: v})
+	default:
+		ls := r.leaders()
+		if len(ls) == 0 {
+			return
+		}
+		// Any server that believes it leads may get the request, including
+		// one cut off in a minority that does not yet know it was deposed.
+		l := ls[rng.IntN(len(ls))]
+		r.w.Do(l, raft.Propose{Data: c.cur.Encode()})
+		c.sent, c.sentAt = true, r.w.Now()
+		if r.cfg.Bug == EarlyAck && c.cur.Op == kv.Put {
+			r.finish(c, kv.Result{OK: true})
+		}
+	}
+}
+
+func (r *runner) finish(c *client, res kv.Result) {
+	r.out.History = append(r.out.History, lin.Op{Client: c.id, Call: c.call, Return: r.tick(), Input: c.cur, Output: res})
+	switch {
+	case c.cur.Op == kv.Put || (c.cur.Op == kv.CAS && res.OK):
+		c.known[c.cur.Key] = c.cur.Value
+	case c.cur.Op == kv.Delete:
+		delete(c.known, c.cur.Key)
+	case res.Found:
+		c.known[c.cur.Key] = res.Value
+	default:
+		delete(c.known, c.cur.Key)
+	}
+	c.done++
+	c.pending = false
+}
+
+func (r *runner) newCommand(c *client, rng *rand.Rand) kv.Command {
+	key := fmt.Sprintf("k%d", rng.IntN(r.cfg.Keys))
+	val := []byte(fmt.Sprintf("c%d-%d", c.id, c.seq)) // unique, so a wrong read points at its writer
+	cmd := kv.Command{Client: c.id, Seq: c.seq, Key: key}
+	switch rng.IntN(6) {
+	case 0, 1:
+		cmd.Op = kv.Get
+	case 2, 3:
+		cmd.Op, cmd.Value = kv.Put, val
+	case 4:
+		cmd.Op = kv.Delete
+	default:
+		cmd.Op, cmd.Value = kv.CAS, val
+		if cur, ok := c.known[key]; ok && rng.IntN(4) != 0 {
+			cmd.Expect = cur
+		} else {
+			cmd.ExpectAbsent = true
+		}
+	}
+	return cmd
+}
+
+// pump hands newly committed entries to every server's machine and records
+// the first reply to each command. A restarted server re-learns the same
+// committed prefix, so carrying on from the old count is right.
+func (r *runner) pump() {
+	for _, id := range r.w.IDs() {
+		ap := r.w.Applied(id)
+		if len(ap) <= r.fed[id] {
+			continue
+		}
+		for _, a := range r.machines[id].Apply(ap[r.fed[id]:]) {
+			if prev, ok := r.byIndex[a.Index]; ok {
+				if prev.Duplicate != a.Duplicate || !sameResult(prev.Result, a.Result) {
+					r.replyErr("servers disagree at log index %d", a.Index)
+				}
+			} else {
+				r.byIndex[a.Index] = a
+				if a.Duplicate {
+					r.out.Duplicates++
+				}
+			}
+			k := cmdKey{a.Command.Client, a.Command.Seq}
+			if first, ok := r.replies[k]; !ok {
+				r.replies[k] = a.Result
+			} else if !sameResult(first, a.Result) {
+				r.replyErr("command %v got two different replies", k)
+			}
+		}
+		r.fed[id] = len(ap)
+	}
+}
+
+func (r *runner) replyErr(format string, a ...any) {
+	if r.out.ReplyErr == nil {
+		r.out.ReplyErr = fmt.Errorf(format, a...)
+	}
+}
+
+func sameResult(a, b kv.Result) bool {
+	return a.Found == b.Found && a.OK == b.OK && a.Stale == b.Stale && a.Invalid == b.Invalid && bytes.Equal(a.Value, b.Value)
+}
+
+type regState struct {
+	present bool
+	value   string
+}
+
+// Model is the sequential specification of the store, one key at a time.
+var Model = lin.Model{
+	Init: func() any { return regState{} },
+	Apply: func(state, input any) (any, any) {
+		s, c := state.(regState), input.(kv.Command)
+		switch c.Op {
+		case kv.Get:
+			return s, kv.Result{Found: s.present, Value: []byte(s.value)}
+		case kv.Put:
+			return regState{true, string(c.Value)}, kv.Result{OK: true}
+		case kv.Delete:
+			return regState{}, kv.Result{Found: s.present, OK: true}
+		}
+		if (c.ExpectAbsent && !s.present) || (!c.ExpectAbsent && s.present && s.value == string(c.Expect)) {
+			return regState{true, string(c.Value)}, kv.Result{OK: true}
+		}
+		return s, kv.Result{Found: s.present, Value: []byte(s.value)}
+	},
+	Equal: func(got, want any) bool {
+		g, w := got.(kv.Result), want.(kv.Result)
+		return g.Found == w.Found && g.OK == w.OK && g.Stale == w.Stale && g.Invalid == w.Invalid && bytes.Equal(g.Value, w.Value)
+	},
+	Key:       func(s any) string { return fmt.Sprintf("%v/%s", s.(regState).present, s.(regState).value) },
+	Partition: func(in any) string { return in.(kv.Command).Key },
+}

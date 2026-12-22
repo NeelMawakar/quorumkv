@@ -2,7 +2,7 @@
 
 A distributed key-value database in Go that stays correct while its servers crash, stall and lose contact with each other. It implements the Raft consensus algorithm from scratch, and a simulator that tries to break it.
 
-**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; a replicated key-value state machine (`internal/kv`) applies retried commands exactly once; the linearizability checker is next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; a replicated key-value state machine (`internal/kv`) applies retried commands exactly once; a linearizability checker (`internal/lin`) validates client histories from random simulations and catches planted bugs; snapshots and membership are next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -39,7 +39,24 @@ Stack: Go, with a small TypeScript replay viewer.
 
 ### Key-value store
 
-`internal/kv` is the state machine on top of the log: `Get`, `Put`, `Delete` and `CAS` (compare-and-swap, optionally "only if absent"). Commands are encoded into log entries; every server applies the same entries in the same order and so reaches the same state. A client that hears nothing must retry, and a retry can land in the log twice, so each command carries `(client, seq)` and the machine keeps the last `seq` and reply per client: a repeat returns the stored reply and changes nothing. Reads go through the log too (see [docs/DECISIONS.md](docs/DECISIONS.md)). `go test ./internal/kv` covers the encoding, edge cases (empty value versus missing key, stale and malformed commands, no aliasing of caller bytes) and a simulated cluster where three clients retry every 10 ticks through crashes, partitions and 10% message loss: each client's replies must match a sequential model, all five servers must end in identical state, and the test fails unless duplicates really reached the log. There is no network server yet; that is the real-cluster item.
+`internal/kv` is the state machine on top of the log: `Get`, `Put`, `Delete` and `CAS` (compare-and-swap, optionally "only if absent"). Commands are encoded into log entries; every server applies the same entries in the same order and so reaches the same state. A client that hears nothing must retry, and a retry can land in the log twice, so each command carries `(client, seq)` and the machine keeps the last `seq` and reply per client: a repeat returns the stored reply and changes nothing. Reads go through the log too (see [docs/DECISIONS.md](docs/DECISIONS.md)). `go test ./internal/kv` covers the encoding and edge cases (empty value versus missing key, stale and malformed commands, no aliasing of caller bytes); retries under faults are tested in `internal/kvsim`. There is no network server yet; that is the real-cluster item.
+
+### Linearizability checking
+
+`internal/lin` decides whether a history of overlapping operations could have come from one correct sequential store, in which an operation that finished before another began comes first (Herlihy and Wing, 1990). It is the Wing and Gong search with Lowe's memoisation of (operations placed, state), run per key since linearizability is local. Operations whose reply never came are optional. It is tested on hand-made histories and against exhaustive search on 4000 random small ones.
+
+`internal/kvsim` runs a five-server cluster with four retrying clients on two keys, crashes (half of them kill a current leader), partitions and 10% message loss, and records what clients saw. Clients may send to any server that thinks it leads, including a stale one. Results below: command `QUORUMKV_SEEDS=1000 go test -count=1 -v ./internal/kvsim`, 4-core Intel Xeon @ 2.30GHz, Go 1.27.5, 2026-12-22 (this takes about 14 minutes; the default `go test` uses 60 seeds, a third of that under `-race`).
+
+| Run | Result |
+|---|---|
+| Correct cluster, no faults | 1000 of 1000 histories linearizable |
+| Correct cluster, faults | 1000 of 1000 linearizable (1378 duplicate log entries suppressed by sessions) |
+| Planted bug: state machine re-runs retries | history not linearizable in 429 of 1000 |
+| Planted bug: reads answered locally, off the log | not linearizable in 969 of 1000 |
+| Planted bug: Put acknowledged before replication | not linearizable in 112 of 1000 |
+| Planted bug: log not synced before acknowledging | not linearizable in 34 of 1000; some check (mostly Raft's safety checker) failed in 303 |
+
+So a bug that only loses an acknowledged write is found in about one run in nine, and the bug set is small: passing says the histories were linearizable, not that every interleaving is. Different configurations per bug are in `kvsim_test.go`.
 
 ## Develop
 

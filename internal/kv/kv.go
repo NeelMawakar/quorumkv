@@ -152,6 +152,10 @@ type session struct {
 type Machine struct {
 	data     map[string][]byte
 	sessions map[uint64]session
+
+	// NoSessions is a planted bug for testing the checkers: the machine runs
+	// every repeated command again. Never set it outside tests.
+	NoSessions bool
 }
 
 // New returns an empty machine.
@@ -190,7 +194,7 @@ func (m *Machine) Apply(entries []raft.Entry) []Applied {
 }
 
 func (m *Machine) applyOne(c Command) (Result, bool) {
-	if s, ok := m.sessions[c.Client]; ok {
+	if s, ok := m.sessions[c.Client]; ok && !m.NoSessions {
 		if c.Seq == s.seq {
 			return cloneResult(s.result), true
 		}
