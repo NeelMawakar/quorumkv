@@ -182,7 +182,8 @@ func apply(d *raft.Durable, body []byte) error {
 			return fmt.Errorf("snapshot at %d does not advance past %d", s.Index, d.Snapshot.Index)
 		}
 		var keep []raft.Entry
-		if k := int(s.Index - d.Snapshot.Index); k <= len(d.Log) && d.Log[k-1].Term == s.Term {
+		// Compare as uint64 first: a huge index must not wrap to a small or negative int.
+		if k := uint64(s.Index - d.Snapshot.Index); k <= uint64(len(d.Log)) && d.Log[k-1].Term == s.Term {
 			keep = append(keep, d.Log[k:]...)
 		}
 		d.Snapshot, d.Log = s, keep
@@ -250,24 +251,36 @@ func (r *reader) u64() uint64 {
 func (r *reader) bytes(n int) []byte { return r.take(n) }
 
 // Image returns the bytes of a fresh log file holding exactly d: the header,
-// the state, the snapshot if any, and the entries in batches. Recover(Image(d))
-// gives back d. It is what Compact writes.
-func Image(d raft.Durable) []byte {
+// the state, the snapshot if any, and the entries in batches that stay well
+// under the record size limit. Recover(Image(d)) gives back d. It is what
+// Compact writes. It fails only if one entry or the snapshot is itself too
+// large for a record, which Write would also have refused.
+func Image(d raft.Durable) ([]byte, error) {
 	out := append([]byte{}, Header...)
-	add := func(a raft.Action) {
+	add := func(a raft.Action) error {
 		b, err := Encode(a)
-		if err != nil {
-			panic(err) // only sizes can fail; see the batching below
-		}
 		out = append(out, b...)
+		return err
 	}
-	add(d.PersistState)
+	if err := add(d.PersistState); err != nil {
+		return nil, err
+	}
 	if d.Snapshot.Index > 0 {
-		add(raft.SaveSnapshot{Snapshot: d.Snapshot})
+		if err := add(raft.SaveSnapshot{Snapshot: d.Snapshot}); err != nil {
+			return nil, err
+		}
 	}
-	const batch = 256
-	for i := 0; i < len(d.Log); i += batch {
-		add(raft.AppendLog{After: d.Log[i].Index - 1, Entries: d.Log[i:min(i+batch, len(d.Log))]})
+	const batchBytes = 1 << 20
+	for i := 0; i < len(d.Log); {
+		j, size := i, 0
+		for j < len(d.Log) && (j == i || size+len(d.Log[j].Data)+32 <= batchBytes) {
+			size += len(d.Log[j].Data) + 32
+			j++
+		}
+		if err := add(raft.AppendLog{After: d.Log[i].Index - 1, Entries: d.Log[i:j]}); err != nil {
+			return nil, err
+		}
+		i = j
 	}
-	return out
+	return out, nil
 }

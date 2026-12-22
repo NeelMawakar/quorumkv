@@ -268,13 +268,14 @@ func chainHash(prev uint64, e raft.Entry) uint64 {
 
 // maybeCompact makes the server snapshot its built-in state machine once
 // enough entries have been applied since the last snapshot.
-func (w *World) maybeCompact(id raft.ID) {
+func (w *World) maybeCompact(id raft.ID) bool {
 	s := w.servers[id]
 	if w.opt.SnapshotEvery <= 0 || w.opt.ExternalState || !s.up || int(s.sm.index-s.snapIndex) < w.opt.SnapshotEvery {
-		return
+		return false
 	}
 	w.log("compact %d through %d", id, s.sm.index)
 	w.apply(id, s, s.proc.Step(raft.Compact{Index: s.sm.index, Data: encodeSM(s.sm.index, s.sm.hash)}))
+	return true
 }
 
 // IDs lists the servers in ascending order.
@@ -384,9 +385,9 @@ func (w *World) step(limit int64) bool {
 			w.log("deliver %s %d->%d t=%d", it.msg.Kind, it.msg.From, it.to, it.msg.Term)
 		}
 		w.apply(it.to, s, s.proc.Step(ev))
-		w.maybeCompact(it.to)
-		if w.Observe != nil {
-			w.Observe(w)
+		w.observe()
+		if w.maybeCompact(it.to) {
+			w.observe() // look again: entries applied and compacted in one step must have been seen first
 		}
 		return true
 	}
@@ -445,7 +446,11 @@ func (w *World) apply(id raft.ID, s *server, acts []raft.Action) {
 		if err != nil {
 			panic(fmt.Sprintf("sim: server %d cannot recover before compaction: %v", id, err))
 		}
-		s.synced = wal.Image(d)
+		img, err := wal.Image(d)
+		if err != nil {
+			panic(err)
+		}
+		s.synced = img
 	}
 }
 
@@ -484,9 +489,9 @@ func (w *World) Do(id raft.ID, ev raft.Event) bool {
 		return false
 	}
 	w.apply(id, s, s.proc.Step(ev))
-	w.maybeCompact(id)
-	if w.Observe != nil {
-		w.Observe(w)
+	w.observe()
+	if w.maybeCompact(id) {
+		w.observe()
 	}
 	return true
 }
@@ -517,4 +522,10 @@ func (w *World) Digest() uint64 {
 		fmt.Fprintf(h, "%d %s\n", r.Time, r.Text)
 	}
 	return h.Sum64()
+}
+
+func (w *World) observe() {
+	if w.Observe != nil {
+		w.Observe(w)
+	}
 }

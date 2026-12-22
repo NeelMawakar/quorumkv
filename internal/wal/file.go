@@ -113,12 +113,16 @@ func (w *File) Compact(path string, d raft.Durable) error {
 		w.failed = fmt.Errorf("wal: compaction failed, file unusable until reopened: %w", err)
 		return w.failed
 	}
+	image, err := Image(d)
+	if err != nil {
+		return err // nothing was touched; the file is still fine
+	}
 	tmp := path + ".compact"
 	nf, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fail(err)
 	}
-	if _, err := nf.Write(Image(d)); err != nil {
+	if _, err := nf.Write(image); err != nil {
 		nf.Close()
 		return fail(err)
 	}

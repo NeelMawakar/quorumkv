@@ -86,7 +86,10 @@ func TestImageRoundTripsEveryState(t *testing.T) {
 	acts, more := script()
 	_ = acts
 	for i, st := range append(states, more...) {
-		img := Image(st)
+		img, err := Image(st)
+		if err != nil {
+			t.Fatal(err)
+		}
 		d, valid, err := Recover(img)
 		if err != nil || valid != len(img) || !same(d, st) {
 			t.Fatalf("state %d: err=%v got %+v want %+v", i, err, d, st)
@@ -107,13 +110,14 @@ func TestImageIsSmallerThanTheHistoryItReplaces(t *testing.T) {
 	if err != nil || len(d.Log) != 10 || d.Log[0].Index != 591 {
 		t.Fatalf("err=%v log=%d", err, len(d.Log))
 	}
-	img := Image(d)
+	img, _ := Image(d)
 	if len(img)*10 > len(data) {
 		t.Fatalf("compacted image %d bytes is not much smaller than %d", len(img), len(data))
 	}
 	// With a long log left, Image must batch rather than emit one huge record.
 	big := raft.Durable{Log: es}
-	if d2, _, err := Recover(Image(big)); err != nil || len(d2.Log) != 600 {
+	bigImg, _ := Image(big)
+	if d2, _, err := Recover(bigImg); err != nil || len(d2.Log) != 600 {
 		t.Fatalf("err=%v", err)
 	}
 }
@@ -192,6 +196,37 @@ func TestStaleCompactionTempFileIsIgnoredOnOpen(t *testing.T) {
 	}
 	w.Close()
 	if _, d, err = Open(path); err != nil || !same(d, states[len(states)-1]) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestHugeSnapshotIndexDoesNotPanic(t *testing.T) {
+	for _, withEntry := range []bool{false, true} {
+		acts := []raft.Action{}
+		if withEntry {
+			acts = append(acts, raft.AppendLog{After: 0, Entries: []raft.Entry{ent(1, 1, "a")}})
+		}
+		acts = append(acts, raft.SaveSnapshot{Snapshot: snap(1<<63+5, 1, "x")}, raft.PersistState{Term: 1})
+		data, _ := build(t, acts)
+		// A snapshot far ahead of the log is legal (a leader's InstallSnapshot): it drops the log.
+		d, _, err := Recover(data)
+		if err != nil || d.Snapshot.Index != 1<<63+5 || len(d.Log) != 0 {
+			t.Fatalf("err=%v snapshot=%d log=%d", err, d.Snapshot.Index, len(d.Log))
+		}
+	}
+}
+
+func TestImageBatchesLargeEntriesUnderTheRecordLimit(t *testing.T) {
+	big := make([]byte, 1<<20)
+	var es []raft.Entry
+	for i := 1; i <= 80; i++ { // 80 MiB in all, more than one record may hold
+		es = append(es, raft.Entry{Term: 1, Index: raft.Index(i), Data: big})
+	}
+	img, err := Image(raft.Durable{Log: es})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, _, err := Recover(img); err != nil || len(d.Log) != 80 {
 		t.Fatalf("err=%v", err)
 	}
 }
