@@ -1,6 +1,9 @@
 package raft
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+)
 
 // Config holds the settings of a node.
 type Config struct {
@@ -8,7 +11,7 @@ type Config struct {
 	Peers []ID // every server in the cluster, including this one
 
 	// Durable is the state read back from disk on restart (zero on first boot).
-	Durable PersistState
+	Durable Durable
 
 	// ElectionTimeout is the base number of ticks without hearing from a
 	// leader before starting an election; the actual timeout is drawn from
@@ -17,6 +20,8 @@ type Config struct {
 	// HeartbeatInterval is how often a leader sends heartbeats, in ticks.
 	// It must be well below ElectionTimeout. Default 2.
 	HeartbeatInterval int
+	// MaxBatch caps the entries in one Append message. Default 64.
+	MaxBatch int
 	// Rand returns a number in [0, n). The core has no random source of its
 	// own; the environment injects one so runs stay reproducible. If nil the
 	// timeout is always ElectionTimeout.
@@ -33,6 +38,12 @@ type Node struct {
 	votedFor ID
 	log      Log
 	leader   ID // who we believe leads the current term, 0 if unknown
+
+	commitIndex Index
+	applied     Index
+	// Leader state, rebuilt on every election.
+	nextIndex  map[ID]Index
+	matchIndex map[ID]Index
 
 	electionElapsed  int
 	electionTimeout  int
@@ -66,7 +77,16 @@ func New(cfg Config) (*Node, error) {
 	if cfg.HeartbeatInterval < 1 || cfg.ElectionTimeout < 2*cfg.HeartbeatInterval {
 		return nil, fmt.Errorf("raft: need ElectionTimeout >= 2*HeartbeatInterval >= 2, got %d and %d", cfg.ElectionTimeout, cfg.HeartbeatInterval)
 	}
+	if cfg.MaxBatch == 0 {
+		cfg.MaxBatch = 64
+	}
 	n := &Node{cfg: cfg, term: cfg.Durable.Term, votedFor: cfg.Durable.VotedFor}
+	for i, e := range cfg.Durable.Log {
+		if e.Index != Index(i+1) || (i > 0 && e.Term < cfg.Durable.Log[i-1].Term) {
+			return nil, fmt.Errorf("raft: durable log is not a valid log at position %d", i+1)
+		}
+		n.log.entries = append(n.log.entries, e)
+	}
 	n.resetElectionTimer()
 	return n, nil
 }
@@ -77,6 +97,9 @@ func (n *Node) Term() Term   { return n.term }
 func (n *Node) VotedFor() ID { return n.votedFor }
 func (n *Node) Leader() ID   { return n.leader }
 func (n *Node) Log() *Log    { return &n.log }
+
+// CommitIndex is the highest index this node knows to be committed.
+func (n *Node) CommitIndex() Index { return n.commitIndex }
 
 func (n *Node) resetElectionTimer() {
 	n.electionElapsed = 0
@@ -94,6 +117,8 @@ func (n *Node) Step(ev Event) []Action {
 	switch e := ev.(type) {
 	case Tick:
 		return n.tick()
+	case Propose:
+		return n.propose(e.Data)
 	case Recv:
 		return n.recv(e.Msg)
 	}
@@ -105,7 +130,7 @@ func (n *Node) tick() []Action {
 		n.heartbeatElapsed++
 		if n.heartbeatElapsed >= n.cfg.HeartbeatInterval {
 			n.heartbeatElapsed = 0
-			return n.broadcastAppend()
+			return n.replicateAll()
 		}
 		return nil
 	}
@@ -145,10 +170,82 @@ func (n *Node) campaign() []Action {
 	return append(out, n.broadcast(MsgVote, n.term)...)
 }
 
+// becomeLeader appends a no-op in the new term. A leader may only count
+// replicas toward committing entries of its own term (paper section 5.4.2), so
+// without the no-op, entries from earlier terms would stay uncommitted until a
+// client happened to write.
 func (n *Node) becomeLeader() []Action {
 	n.role, n.leader, n.votes = Leader, n.cfg.ID, nil
 	n.heartbeatElapsed = 0
-	return n.broadcastAppend()
+	n.nextIndex, n.matchIndex = map[ID]Index{}, map[ID]Index{}
+	for _, p := range n.cfg.Peers {
+		n.nextIndex[p] = n.log.LastIndex() + 1
+	}
+	return n.appendLocal(nil)
+}
+
+func (n *Node) propose(data []byte) []Action {
+	if n.role != Leader {
+		return nil
+	}
+	if data == nil {
+		data = []byte{} // nil is reserved for the leader's no-op
+	}
+	return n.appendLocal(data)
+}
+
+// appendLocal adds an entry to the leader's own log, persists it, then
+// replicates. A single-server cluster commits immediately.
+func (n *Node) appendLocal(data []byte) []Action {
+	after := n.log.LastIndex()
+	e := n.log.Append(n.term, data)
+	n.matchIndex[n.cfg.ID] = e.Index
+	out := []Action{AppendLog{After: after, Entries: []Entry{e}}}
+	out = append(out, n.advanceCommit()...)
+	return append(out, n.replicateAll()...)
+}
+
+// advanceCommit commits the highest index stored on a majority whose entry is
+// from the current term, then releases newly committed entries.
+func (n *Node) advanceCommit() []Action {
+	if n.role == Leader {
+		var m []Index
+		for _, p := range n.cfg.Peers {
+			m = append(m, n.matchIndex[p])
+		}
+		sort.Slice(m, func(i, j int) bool { return m[i] > m[j] })
+		cand := m[n.quorum()-1] // stored on at least a quorum of servers
+		if t, _ := n.log.Term(cand); cand > n.commitIndex && t == n.term {
+			n.commitIndex = cand
+		}
+	}
+	if n.applied >= n.commitIndex {
+		return nil
+	}
+	es := n.log.Entries(n.applied+1, n.commitIndex, int(n.commitIndex-n.applied))
+	n.applied = n.commitIndex
+	return []Action{Committed{Entries: es}}
+}
+
+func (n *Node) replicateAll() []Action {
+	var out []Action
+	for _, p := range n.cfg.Peers {
+		if p != n.cfg.ID {
+			out = append(out, n.replicateTo(p))
+		}
+	}
+	return out
+}
+
+// replicateTo sends peer p whatever it is missing (possibly nothing, which
+// makes the message a heartbeat).
+func (n *Node) replicateTo(p ID) Action {
+	next := n.nextIndex[p]
+	prevTerm, _ := n.log.Term(next - 1)
+	return Send{Message{Kind: MsgAppend, From: n.cfg.ID, To: p, Term: n.term,
+		PrevLogIndex: next - 1, PrevLogTerm: prevTerm,
+		Entries:      n.log.Entries(next, n.log.LastIndex(), n.cfg.MaxBatch),
+		LeaderCommit: n.commitIndex}}
 }
 
 func (n *Node) broadcast(k Kind, term Term) []Action {
@@ -162,8 +259,6 @@ func (n *Node) broadcast(k Kind, term Term) []Action {
 	}
 	return out
 }
-
-func (n *Node) broadcastAppend() []Action { return n.broadcast(MsgAppend, n.term) }
 
 func (n *Node) recv(m Message) []Action {
 	var out []Action
@@ -183,6 +278,8 @@ func (n *Node) recv(m Message) []Action {
 		out = append(out, n.handlePreVoteReply(m)...)
 	case MsgAppend:
 		out = append(out, n.handleAppend(m)...)
+	case MsgAppendReply:
+		out = append(out, n.handleAppendReply(m)...)
 	}
 	return out
 }
@@ -245,17 +342,72 @@ func (n *Node) handleVoteReply(m Message) []Action {
 	return nil
 }
 
-// handleAppend processes a leader's heartbeat.
+// handleAppend is the follower side of log replication (paper figure 2).
 func (n *Node) handleAppend(m Message) []Action {
-	reply := Send{Message{Kind: MsgAppendReply, From: n.cfg.ID, To: m.From, Term: n.term}}
+	reply := Message{Kind: MsgAppendReply, From: n.cfg.ID, To: m.From, Term: n.term}
 	if m.Term < n.term {
-		return []Action{reply} // stale leader: our higher term tells it to step down
+		return []Action{Send{reply}} // stale leader: our higher term tells it to step down
 	}
 	if n.role == Leader {
 		return nil // two leaders in one term would break safety; never happens, the simulator checks
 	}
 	n.role, n.leader, n.votes = Follower, m.From, nil
 	n.electionElapsed = 0
-	reply.Msg.Granted = true
-	return []Action{reply}
+
+	// The log must contain the entry just before the new ones, with the same term.
+	if t, ok := n.log.Term(m.PrevLogIndex); !ok {
+		reply.Hint = n.log.LastIndex() + 1
+		return []Action{Send{reply}}
+	} else if t != m.PrevLogTerm {
+		reply.Hint = n.log.FirstIndexOfTerm(t, m.PrevLogIndex)
+		return []Action{Send{reply}}
+	}
+
+	// Skip entries we already hold. Truncate only at the first real conflict,
+	// so a delayed or duplicated message can never delete entries that a newer
+	// message already delivered.
+	var out []Action
+	for i, e := range m.Entries {
+		if t, ok := n.log.Term(e.Index); ok && t == e.Term {
+			continue
+		}
+		after := e.Index - 1
+		n.log.Truncate(after)
+		rest := append([]Entry(nil), m.Entries[i:]...)
+		n.log.entries = append(n.log.entries, rest...)
+		out = append(out, AppendLog{After: after, Entries: rest})
+		break
+	}
+	match := m.PrevLogIndex + Index(len(m.Entries))
+	// Only entries covered by this message are known to equal the leader's;
+	// anything beyond may be a stale tail from an older term.
+	if m.LeaderCommit > n.commitIndex {
+		n.commitIndex = min(m.LeaderCommit, match)
+	}
+	out = append(out, n.advanceCommit()...)
+	reply.Granted, reply.MatchIndex = true, match
+	return append(out, Send{reply})
+}
+
+func (n *Node) handleAppendReply(m Message) []Action {
+	if n.role != Leader || m.Term != n.term {
+		return nil
+	}
+	p := m.From
+	if m.Granted {
+		if m.MatchIndex > n.matchIndex[p] {
+			n.matchIndex[p] = m.MatchIndex
+		}
+		n.nextIndex[p] = max(n.nextIndex[p], n.matchIndex[p]+1)
+		out := n.advanceCommit()
+		if n.nextIndex[p] <= n.log.LastIndex() {
+			out = append(out, n.replicateTo(p)) // more to send: keep the pipe moving
+		}
+		return out
+	}
+	// Rejected: back up to the follower's hint, but never below what it has
+	// already proven it holds (a delayed rejection must not undo progress).
+	next := min(n.nextIndex[p]-1, m.Hint)
+	n.nextIndex[p] = max(next, n.matchIndex[p]+1, 1)
+	return []Action{n.replicateTo(p)}
 }

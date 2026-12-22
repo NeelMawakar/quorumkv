@@ -32,7 +32,8 @@ func (r Role) String() string {
 	return [...]string{"follower", "pre-candidate", "candidate", "leader"}[r]
 }
 
-// Entry is one log record. Data is opaque to consensus.
+// Entry is one log record. Data is opaque to consensus. An entry with nil
+// Data is the no-op a new leader appends so it can commit older entries.
 type Entry struct {
 	Term  Term
 	Index Index
@@ -51,8 +52,18 @@ type Message struct {
 	LastLogIndex Index
 	LastLogTerm  Term
 
-	// Responses.
-	Granted bool
+	// Append: where the entries attach, the entries, and the leader's commit index.
+	PrevLogIndex Index
+	PrevLogTerm  Term
+	Entries      []Entry
+	LeaderCommit Index
+
+	// Responses. For an Append reply, Granted says the entries were accepted
+	// and MatchIndex is the highest index now known to equal the leader's log.
+	// On rejection Hint is where the leader should retry from.
+	Granted    bool
+	MatchIndex Index
+	Hint       Index
 }
 
 // Kind identifies the RPC.
@@ -63,7 +74,7 @@ const (
 	MsgVoteReply
 	MsgPreVote
 	MsgPreVoteReply
-	MsgAppend // leader heartbeat; log entries are added by the replication item
+	MsgAppend // heartbeat and log replication
 	MsgAppendReply
 )
 
@@ -95,8 +106,13 @@ type Tick struct{}
 // Recv delivers a message from a peer.
 type Recv struct{ Msg Message }
 
-func (Tick) isEvent() {}
-func (Recv) isEvent() {}
+// Propose asks the node to append a command to the replicated log. Only a
+// leader accepts it; anyone else ignores it and the client must retry elsewhere.
+type Propose struct{ Data []byte }
+
+func (Tick) isEvent()    {}
+func (Recv) isEvent()    {}
+func (Propose) isEvent() {}
 
 // Action is something the node asks its environment to do.
 type Action interface{ isAction() }
@@ -113,5 +129,32 @@ type PersistState struct {
 	VotedFor ID
 }
 
+// AppendLog asks the environment to make the log stable: drop every entry
+// after index After, then append Entries. It obeys the same ordering rule as
+// PersistState: a follower's acknowledgement must not leave before it.
+type AppendLog struct {
+	After   Index
+	Entries []Entry
+}
+
+// Committed hands entries that are now committed, in order and exactly once
+// per process lifetime, to the state machine. A restarted server replays from
+// index 1 as it re-learns the commit index.
+type Committed struct{ Entries []Entry }
+
+// Durable is everything a server finds on disk when it starts.
+type Durable struct {
+	PersistState
+	Log []Entry
+}
+
+// Clone returns a copy that shares no memory with d.
+func (d Durable) Clone() Durable {
+	d.Log = append([]Entry(nil), d.Log...)
+	return d
+}
+
 func (Send) isAction()         {}
 func (PersistState) isAction() {}
+func (AppendLog) isAction()    {}
+func (Committed) isAction()    {}

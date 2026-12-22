@@ -1,6 +1,9 @@
 package raft
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func mustNew(t *testing.T, id ID) *Node {
 	t.Helper()
@@ -149,7 +152,7 @@ func TestStepIsDeterministic(t *testing.T) {
 		t.Fatal("different lengths")
 	}
 	for i := range a {
-		if a[i] != b[i] {
+		if !reflect.DeepEqual(a[i], b[i]) {
 			t.Fatalf("action %d differs", i)
 		}
 	}
