@@ -62,7 +62,8 @@ func build(t *testing.T, acts []raft.Action) (data []byte, ends []int) {
 }
 
 func same(a, b raft.Durable) bool {
-	if a.Term != b.Term || a.VotedFor != b.VotedFor || len(a.Log) != len(b.Log) {
+	if a.Term != b.Term || a.VotedFor != b.VotedFor || len(a.Log) != len(b.Log) ||
+		a.Snapshot.Index != b.Snapshot.Index || a.Snapshot.Term != b.Snapshot.Term || !bytes.Equal(a.Snapshot.Data, b.Snapshot.Data) {
 		return false
 	}
 	for i := range a.Log {
@@ -247,6 +248,13 @@ func FuzzRecover(f *testing.F) {
 		data = append(data, b...)
 	}
 	f.Add(data)
+	sacts, _ := snapScript()
+	sdata := append([]byte(nil), Header...)
+	for _, a := range sacts {
+		b, _ := Encode(a)
+		sdata = append(sdata, b...)
+	}
+	f.Add(sdata)
 	f.Add(Header)
 	f.Fuzz(func(t *testing.T, b []byte) {
 		d, valid, err := Recover(b)

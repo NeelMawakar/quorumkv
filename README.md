@@ -2,7 +2,7 @@
 
 A distributed key-value database in Go that stays correct while its servers crash, stall and lose contact with each other. It implements the Raft consensus algorithm from scratch, and a simulator that tries to break it.
 
-**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; a replicated key-value state machine (`internal/kv`) applies retried commands exactly once; a linearizability checker (`internal/lin`) validates client histories from random simulations and catches planted bugs; snapshots and membership are next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; a replicated key-value state machine (`internal/kv`) applies retried commands exactly once; a linearizability checker (`internal/lin`) validates client histories from random simulations and catches planted bugs; snapshots (log compaction and transfer) work under simulated crashes; membership changes are next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -36,6 +36,12 @@ Stack: Go, with a small TypeScript replay viewer.
 ### Safety checks
 
 `sim.Safety` runs after every simulated step and checks the five properties of Raft's figure 3: election safety, leader append-only, log matching, leader completeness and state machine safety. `go test ./internal/sim` runs 60 seeds of five servers under 10% message loss, duplication, partitions, crashes and restarts while clients keep proposing, then requires every server to converge to the same log. The checker is itself tested on hand-built violating snapshots.
+
+### Snapshots
+
+The state machine, not Raft, decides when to snapshot: it hands the node a `raft.Compact{Index, Data}` event once it has applied that far, and the node drops the log through `Index` and asks the environment to save the snapshot (`SaveSnapshot`). The log remembers the term of the last dropped entry so the next one can still be checked. A leader whose follower needs entries it no longer has sends the whole snapshot in one `InstallSnapshot` message (paper figure 13, without chunking), at most once per election timeout; the follower saves it, tells its state machine to load it (`RestoreSnapshot`), and keeps its own log suffix only if it holds the snapshot's last entry with the same term. In the write-ahead log a snapshot is one record; recovery drops the entries it covers, and `wal.File.Compact` rewrites the file into a minimal image through a temporary file and a rename. `kv.Machine.Snapshot` writes keys, values, the session table (so retries stay exactly-once after a restore) and the applied index in a canonical encoding that `Restore` checks strictly (`go test ./internal/kv -fuzz FuzzRestore`).
+
+The simulator checks them three ways: its built-in state machine hashes every applied entry and every snapshot must carry the hash that all servers computed at that index; the safety checker works on logs that start after a snapshot; and `internal/kvsim` restarts servers from snapshots with fresh state machines while clients retry. `go test ./internal/sim -run Snapshot -v` and `go test ./internal/kvsim -run Snapshot -v` print how many snapshots were taken and installed. Not done: chunked transfer (a snapshot is one message, so it must fit in memory), and session expiry (the session table still grows with every client ever seen; it is now included in each snapshot).
 
 ### Key-value store
 

@@ -102,3 +102,50 @@ func TestPlantedBugsAreCaught(t *testing.T) {
 		}
 	}
 }
+
+// With every server compacting its log after only a few entries, so that
+// restarts load snapshots and lagging servers are sent them, clients must
+// still see a linearizable store, with all servers converging to one state.
+func TestLinearizableWithSnapshots(t *testing.T) {
+	n, snaps, installs, dups := seeds(100), 0, 0, 0
+	start := time.Now()
+	for seed := 1; seed <= n; seed++ {
+		o := Run(Config{Seed: uint64(seed), Faults: true, Intensity: 2, SnapshotEvery: 4, OpsPerClient: 20})
+		if o.Failed() {
+			t.Fatalf("seed %d: lin=%s safety=%v reply=%v state=%v unfinished=%d", seed, o.Lin, o.SafetyErr, o.ReplyErr, o.StateErr, o.Unfinished)
+		}
+		snaps, installs, dups = snaps+o.Snapshots, installs+o.Installs, dups+o.Duplicates
+	}
+	t.Logf("%d simulations linearizable; %d snapshots taken, %d installed from a leader, %d retries suppressed, in %v",
+		n, snaps, installs, dups, time.Since(start).Round(time.Millisecond))
+	if snaps < n || installs == 0 {
+		t.Fatalf("%d snapshots and %d installs: the run is too gentle to test them", snaps, installs)
+	}
+}
+
+// A snapshot that forgets the session table lets a restored server run a
+// retry twice. The checks must notice.
+func TestPlantedSnapshotBugIsCaught(t *testing.T) {
+	n, linCaught, anyCaught := seeds(60), 0, 0
+	for seed := 1; seed <= n; seed++ {
+		o := Run(Config{Seed: uint64(seed), Bug: SnapshotNoSessions, Faults: true, Intensity: 2, SnapshotEvery: 3,
+			RetryAfter: 3, Clients: 5, OpsPerClient: 30})
+		if !o.Lin.OK {
+			linCaught++
+		}
+		if o.Failed() {
+			anyCaught++
+		}
+	}
+	t.Logf("bug snapshot-no-sessions: not linearizable in %d of %d runs; some check failed in %d (the replica-agreement checks fire first)", linCaught, n, anyCaught)
+	if anyCaught == 0 {
+		t.Fatal("a snapshot without sessions went unnoticed")
+	}
+}
+
+func TestSnapshotRunsReplayExactly(t *testing.T) {
+	c := Config{Seed: 5, Faults: true, SnapshotEvery: 4}
+	if a, b := Run(c), Run(c); a.TraceDigest != b.TraceDigest || a.Snapshots != b.Snapshots {
+		t.Fatal("same seed gave different runs")
+	}
+}

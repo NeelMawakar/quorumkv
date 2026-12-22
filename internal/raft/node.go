@@ -39,11 +39,15 @@ type Node struct {
 	log      Log
 	leader   ID // who we believe leads the current term, 0 if unknown
 
+	snap        Snapshot // the latest snapshot, which a lagging follower may be sent
 	commitIndex Index
 	applied     Index
 	// Leader state, rebuilt on every election.
 	nextIndex  map[ID]Index
 	matchIndex map[ID]Index
+	// snapWait counts ticks before a snapshot may be sent to a peer again,
+	// so a slow follower is not flooded while the last copy is in flight.
+	snapWait map[ID]int
 
 	electionElapsed  int
 	electionTimeout  int
@@ -81,8 +85,14 @@ func New(cfg Config) (*Node, error) {
 		cfg.MaxBatch = 64
 	}
 	n := &Node{cfg: cfg, term: cfg.Durable.Term, votedFor: cfg.Durable.VotedFor}
+	if s := cfg.Durable.Snapshot; s.Index > 0 {
+		n.snap = s.Clone()
+		n.log.offset, n.log.offsetTerm = s.Index, s.Term
+		// The state machine is restored from the snapshot before the node runs.
+		n.commitIndex, n.applied = s.Index, s.Index
+	}
 	for i, e := range cfg.Durable.Log {
-		if e.Index != Index(i+1) || (i > 0 && e.Term < cfg.Durable.Log[i-1].Term) {
+		if e.Index != n.log.offset+Index(i+1) || (i > 0 && e.Term < cfg.Durable.Log[i-1].Term) || (i == 0 && e.Term < n.log.offsetTerm) {
 			return nil, fmt.Errorf("raft: durable log is not a valid log at position %d", i+1)
 		}
 		n.log.entries = append(n.log.entries, e)
@@ -121,12 +131,34 @@ func (n *Node) Step(ev Event) []Action {
 		return n.propose(e.Data)
 	case Recv:
 		return n.recv(e.Msg)
+	case Compact:
+		return n.compact(e)
 	}
 	panic(fmt.Sprintf("raft: unknown event %T", ev))
 }
 
+// compact drops the log through the state machine's snapshot. It is a bug in
+// the caller, not a network fault, to compact past what was delivered, so it panics.
+func (n *Node) compact(c Compact) []Action {
+	if c.Index > n.applied {
+		panic(fmt.Sprintf("raft: Compact(%d) is beyond the %d entries delivered so far", c.Index, n.applied))
+	}
+	if c.Index <= n.log.Offset() {
+		return nil // already covered by a newer snapshot
+	}
+	t, _ := n.log.Term(c.Index)
+	n.snap = Snapshot{Index: c.Index, Term: t, Data: append([]byte{}, c.Data...)}
+	n.log.CompactTo(c.Index, t)
+	return []Action{SaveSnapshot{n.snap.Clone()}}
+}
+
 func (n *Node) tick() []Action {
 	if n.role == Leader {
+		for _, p := range n.cfg.Peers {
+			if n.snapWait[p] > 0 {
+				n.snapWait[p]--
+			}
+		}
 		n.heartbeatElapsed++
 		if n.heartbeatElapsed >= n.cfg.HeartbeatInterval {
 			n.heartbeatElapsed = 0
@@ -177,7 +209,7 @@ func (n *Node) campaign() []Action {
 func (n *Node) becomeLeader() []Action {
 	n.role, n.leader, n.votes = Leader, n.cfg.ID, nil
 	n.heartbeatElapsed = 0
-	n.nextIndex, n.matchIndex = map[ID]Index{}, map[ID]Index{}
+	n.nextIndex, n.matchIndex, n.snapWait = map[ID]Index{}, map[ID]Index{}, map[ID]int{}
 	for _, p := range n.cfg.Peers {
 		n.nextIndex[p] = n.log.LastIndex() + 1
 	}
@@ -241,6 +273,18 @@ func (n *Node) replicateAll() []Action {
 // makes the message a heartbeat).
 func (n *Node) replicateTo(p ID) Action {
 	next := n.nextIndex[p]
+	if next-1 < n.log.Offset() {
+		// The entries the peer needs were compacted away. Send the snapshot,
+		// but not again until the last copy has had time to be answered; in
+		// between, a heartbeat anchored at the snapshot keeps its timer quiet.
+		if n.snapWait[p] == 0 {
+			n.snapWait[p] = n.cfg.ElectionTimeout
+			return Send{Message{Kind: MsgInstallSnapshot, From: n.cfg.ID, To: p, Term: n.term, Snapshot: n.snap}}
+		}
+		next = n.log.Offset() + 1
+		return Send{Message{Kind: MsgAppend, From: n.cfg.ID, To: p, Term: n.term,
+			PrevLogIndex: next - 1, PrevLogTerm: n.log.offsetTerm, LeaderCommit: min(n.commitIndex, n.log.Offset())}}
+	}
 	prevTerm, _ := n.log.Term(next - 1)
 	return Send{Message{Kind: MsgAppend, From: n.cfg.ID, To: p, Term: n.term,
 		PrevLogIndex: next - 1, PrevLogTerm: prevTerm,
@@ -280,6 +324,8 @@ func (n *Node) recv(m Message) []Action {
 		out = append(out, n.handleAppend(m)...)
 	case MsgAppendReply:
 		out = append(out, n.handleAppendReply(m)...)
+	case MsgInstallSnapshot:
+		out = append(out, n.handleInstallSnapshot(m)...)
 	}
 	return out
 }
@@ -354,12 +400,27 @@ func (n *Node) handleAppend(m Message) []Action {
 	n.role, n.leader, n.votes = Follower, m.From, nil
 	n.electionElapsed = 0
 
+	// Entries we compacted are committed, so the leader's copy equals ours:
+	// skip the part of the message that lies inside the snapshot.
+	entries, prev, prevTerm := m.Entries, m.PrevLogIndex, m.PrevLogTerm
+	if prev < n.log.Offset() {
+		skip := min(int(n.log.Offset()-prev), len(entries))
+		entries, prev = entries[skip:], prev+Index(skip)
+		if prev < n.log.Offset() {
+			// Nothing in the message reaches past the snapshot. It proves a
+			// match only up to where it ends, which is all we claim.
+			reply.Granted, reply.MatchIndex = true, prev
+			return []Action{Send{reply}}
+		}
+		prevTerm, _ = n.log.Term(prev)
+	}
+
 	// The log must contain the entry just before the new ones, with the same term.
-	if t, ok := n.log.Term(m.PrevLogIndex); !ok {
+	if t, ok := n.log.Term(prev); !ok {
 		reply.Hint = n.log.LastIndex() + 1
 		return []Action{Send{reply}}
-	} else if t != m.PrevLogTerm {
-		reply.Hint = n.log.FirstIndexOfTerm(t, m.PrevLogIndex)
+	} else if t != prevTerm {
+		reply.Hint = n.log.FirstIndexOfTerm(t, prev)
 		return []Action{Send{reply}}
 	}
 
@@ -367,13 +428,13 @@ func (n *Node) handleAppend(m Message) []Action {
 	// so a delayed or duplicated message can never delete entries that a newer
 	// message already delivered.
 	var out []Action
-	for i, e := range m.Entries {
+	for i, e := range entries {
 		if t, ok := n.log.Term(e.Index); ok && t == e.Term {
 			continue
 		}
 		after := e.Index - 1
 		n.log.Truncate(after)
-		rest := CloneEntries(m.Entries[i:])
+		rest := CloneEntries(entries[i:])
 		n.log.entries = append(n.log.entries, rest...)
 		out = append(out, AppendLog{After: after, Entries: CloneEntries(rest)})
 		break
@@ -415,4 +476,33 @@ func (n *Node) handleAppendReply(m Message) []Action {
 	next := min(n.nextIndex[p]-1, m.Hint)
 	n.nextIndex[p] = max(next, n.matchIndex[p]+1, 1)
 	return []Action{n.replicateTo(p)}
+}
+
+// handleInstallSnapshot is the follower side of snapshot transfer (paper
+// figure 13, with the whole snapshot in one message). A snapshot that does not
+// go beyond what we have committed teaches us nothing and is just
+// acknowledged. Otherwise it is saved, the state machine is told to load it,
+// and the log is cut: entries after the snapshot are kept only if our log has
+// the snapshot's last entry, since then log matching says they agree with the
+// leader's.
+func (n *Node) handleInstallSnapshot(m Message) []Action {
+	reply := Message{Kind: MsgAppendReply, From: n.cfg.ID, To: m.From, Term: n.term}
+	if m.Term < n.term {
+		return []Action{Send{reply}}
+	}
+	if n.role == Leader {
+		return nil
+	}
+	n.role, n.leader, n.votes = Follower, m.From, nil
+	n.electionElapsed = 0
+	snap := m.Snapshot
+	reply.Granted, reply.MatchIndex = true, snap.Index
+	if snap.Index <= n.commitIndex {
+		return []Action{Send{reply}} // committed entries are the same everywhere
+	}
+	snap = snap.Clone()
+	n.snap = snap
+	n.log.CompactTo(snap.Index, snap.Term)
+	n.commitIndex, n.applied = snap.Index, snap.Index
+	return []Action{SaveSnapshot{snap.Clone()}, RestoreSnapshot{snap.Clone()}, Send{reply}}
 }

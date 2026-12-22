@@ -98,3 +98,52 @@ func (w *File) Sync() error {
 
 // Close closes the file.
 func (w *File) Close() error { return w.f.Close() }
+
+// Compact atomically replaces the file's contents with the minimal image of d,
+// which must be what the file currently recovers to. It writes a temporary
+// file, syncs it, renames it over the log and syncs the directory, so a crash
+// at any point leaves either the old complete file or the new one. The caller
+// must have synced everything written so far. After an error the File is
+// unusable and the log must be reopened.
+func (w *File) Compact(path string, d raft.Durable) error {
+	if w.failed != nil {
+		return w.failed
+	}
+	fail := func(err error) error {
+		w.failed = fmt.Errorf("wal: compaction failed, file unusable until reopened: %w", err)
+		return w.failed
+	}
+	image, err := Image(d)
+	if err != nil {
+		return err // nothing was touched; the file is still fine
+	}
+	tmp := path + ".compact"
+	nf, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fail(err)
+	}
+	if _, err := nf.Write(image); err != nil {
+		nf.Close()
+		return fail(err)
+	}
+	if err := nf.Sync(); err != nil {
+		nf.Close()
+		return fail(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		nf.Close()
+		return fail(err)
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err == nil {
+		err = dir.Sync()
+		dir.Close()
+	}
+	if err != nil {
+		nf.Close()
+		return fail(err)
+	}
+	w.f.Close()
+	w.f = nf // positioned at its end, ready for appends
+	return nil
+}
