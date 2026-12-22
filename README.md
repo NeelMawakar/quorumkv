@@ -2,7 +2,7 @@
 
 A distributed key-value database in Go that stays correct while its servers crash, stall and lose contact with each other. It implements the Raft consensus algorithm from scratch, and a simulator that tries to break it.
 
-**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; the key-value store is next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; a replicated key-value state machine (`internal/kv`) applies retried commands exactly once; the linearizability checker is next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -36,6 +36,10 @@ Stack: Go, with a small TypeScript replay viewer.
 ### Safety checks
 
 `sim.Safety` runs after every simulated step and checks the five properties of Raft's figure 3: election safety, leader append-only, log matching, leader completeness and state machine safety. `go test ./internal/sim` runs 60 seeds of five servers under 10% message loss, duplication, partitions, crashes and restarts while clients keep proposing, then requires every server to converge to the same log. The checker is itself tested on hand-built violating snapshots.
+
+### Key-value store
+
+`internal/kv` is the state machine on top of the log: `Get`, `Put`, `Delete` and `CAS` (compare-and-swap, optionally "only if absent"). Commands are encoded into log entries; every server applies the same entries in the same order and so reaches the same state. A client that hears nothing must retry, and a retry can land in the log twice, so each command carries `(client, seq)` and the machine keeps the last `seq` and reply per client: a repeat returns the stored reply and changes nothing. Reads go through the log too (see [docs/DECISIONS.md](docs/DECISIONS.md)). `go test ./internal/kv` covers the encoding, edge cases (empty value versus missing key, stale and malformed commands, no aliasing of caller bytes) and a simulated cluster where three clients retry every 10 ticks through crashes, partitions and 10% message loss: each client's replies must match a sequential model, all five servers must end in identical state, and the test fails unless duplicates really reached the log. There is no network server yet; that is the real-cluster item.
 
 ## Develop
 
