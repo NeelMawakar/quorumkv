@@ -1,23 +1,31 @@
 package raft
 
 // Log is the in-memory replicated log. Indexes start at 1; index 0 is a
-// sentinel with term 0, so "empty log" needs no special case.
+// sentinel with term 0, so "empty log" needs no special case. After a
+// snapshot the entries through offset are gone, but the log still knows the
+// term of the last of them, so the entry after it can be checked.
 type Log struct {
-	entries []Entry // entries[i] holds index i+1
+	offset     Index   // entries through this index were compacted away
+	offsetTerm Term    // term of the entry at offset (0 when offset is 0)
+	entries    []Entry // entries[i] holds index offset+i+1
 }
 
-// LastIndex returns the index of the last entry, or 0.
-func (l *Log) LastIndex() Index { return Index(len(l.entries)) }
+// Offset is the highest compacted index (0 if nothing was compacted).
+func (l *Log) Offset() Index { return l.offset }
 
-// Term returns the term at index i. Index 0 has term 0; ok is false past the end.
+// LastIndex returns the index of the last entry, or the offset if none remain.
+func (l *Log) LastIndex() Index { return l.offset + Index(len(l.entries)) }
+
+// Term returns the term at index i. Index 0 and the offset itself are known;
+// ok is false for compacted indexes and past the end.
 func (l *Log) Term(i Index) (t Term, ok bool) {
-	if i == 0 {
-		return 0, true
+	if i == l.offset {
+		return l.offsetTerm, true
 	}
-	if i > l.LastIndex() {
+	if i < l.offset || i > l.LastIndex() {
 		return 0, false
 	}
-	return l.entries[i-1].Term, true
+	return l.entries[i-l.offset-1].Term, true
 }
 
 // LastTerm returns the term of the last entry, or 0.
@@ -48,9 +56,10 @@ func (l *Log) UpToDate(lastTerm Term, lastIndex Index) bool {
 }
 
 // Entries returns a copy of entries from..to inclusive, at most max of them.
+// Compacted entries are not returned.
 func (l *Log) Entries(from, to Index, max int) []Entry {
-	if from < 1 {
-		from = 1
+	if from <= l.offset {
+		from = l.offset + 1
 	}
 	if to > l.LastIndex() {
 		to = l.LastIndex()
@@ -61,20 +70,39 @@ func (l *Log) Entries(from, to Index, max int) []Entry {
 	if int(to-from)+1 > max {
 		to = from + Index(max) - 1
 	}
-	return CloneEntries(l.entries[from-1 : to])
+	return CloneEntries(l.entries[from-l.offset-1 : to-l.offset])
 }
 
-// Truncate drops every entry after index i.
+// Truncate drops every entry after index i. Compacted entries are committed,
+// so asking to cut below the offset is a bug in the caller.
 func (l *Log) Truncate(i Index) {
-	if i < l.LastIndex() {
-		l.entries = l.entries[:i]
+	if i < l.offset {
+		panic("raft: truncating below the snapshot")
 	}
+	if i < l.LastIndex() {
+		l.entries = l.entries[:i-l.offset]
+	}
+}
+
+// CompactTo drops every entry through index i, which becomes the new offset
+// with term t. If the log has an entry at i with term t the later entries are
+// kept; otherwise the log is empty afterwards. The remaining entries are
+// copied so the dropped ones can be freed.
+func (l *Log) CompactTo(i Index, t Term) {
+	if i <= l.offset {
+		return
+	}
+	var rest []Entry
+	if have, ok := l.Term(i); ok && have == t {
+		rest = append(rest, l.entries[i-l.offset:]...)
+	}
+	l.offset, l.offsetTerm, l.entries = i, t, rest
 }
 
 // FirstIndexOfTerm returns the lowest index whose entry has term t, scanning
 // back from index from; it is used to give a rejected leader a fast hint.
 func (l *Log) FirstIndexOfTerm(t Term, from Index) Index {
-	for from > 1 && l.entries[from-2].Term == t {
+	for from-1 > l.offset && l.entries[from-l.offset-2].Term == t {
 		from--
 	}
 	return from

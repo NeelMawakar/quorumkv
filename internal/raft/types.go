@@ -64,6 +64,19 @@ type Message struct {
 	Granted    bool
 	MatchIndex Index
 	Hint       Index
+
+	// InstallSnapshot: the leader's snapshot. Its Data is shared between
+	// copies of the message and must never be modified by anyone.
+	Snapshot Snapshot
+}
+
+// Snapshot is the state machine's state after applying every entry up to and
+// including Index, whose entry had term Term. Data is opaque to consensus.
+// Index 0 means "no snapshot".
+type Snapshot struct {
+	Index Index
+	Term  Term
+	Data  []byte
 }
 
 // Kind identifies the RPC.
@@ -76,6 +89,7 @@ const (
 	MsgPreVoteReply
 	MsgAppend // heartbeat and log replication
 	MsgAppendReply
+	MsgInstallSnapshot // a follower too far behind for the log gets the snapshot; it answers with MsgAppendReply
 )
 
 func (k Kind) String() string {
@@ -92,6 +106,8 @@ func (k Kind) String() string {
 		return "Append"
 	case MsgAppendReply:
 		return "AppendReply"
+	case MsgInstallSnapshot:
+		return "InstallSnapshot"
 	}
 	return fmt.Sprintf("Kind(%d)", uint8(k))
 }
@@ -110,9 +126,20 @@ type Recv struct{ Msg Message }
 // leader accepts it; anyone else ignores it and the client must retry elsewhere.
 type Propose struct{ Data []byte }
 
+// Compact tells the node that the state machine has made a snapshot, Data, of
+// its state after applying every entry up to Index. Index must have been
+// delivered through Committed already. The node then drops the log through
+// Index. The state machine, not consensus, decides when to do this and what
+// the bytes mean.
+type Compact struct {
+	Index Index
+	Data  []byte
+}
+
 func (Tick) isEvent()    {}
 func (Recv) isEvent()    {}
 func (Propose) isEvent() {}
+func (Compact) isEvent() {}
 
 // Action is something the node asks its environment to do.
 type Action interface{ isAction() }
@@ -142,22 +169,51 @@ type AppendLog struct {
 // index 1 as it re-learns the commit index.
 type Committed struct{ Entries []Entry }
 
-// Durable is everything a server finds on disk when it starts.
+// SaveSnapshot asks the environment to store the snapshot durably and then
+// discard every log entry up to Snapshot.Index (entries after it stay if the
+// log has one at that index with Snapshot.Term, otherwise the whole log goes).
+// It obeys the same ordering rule as PersistState: an acknowledgement that
+// depends on it must not leave first. Writing the snapshot and dropping the
+// prefix must be one atomic step, or a crash could lose entries that no
+// snapshot covers.
+type SaveSnapshot struct{ Snapshot Snapshot }
+
+// RestoreSnapshot tells the state machine to throw away its state and load
+// the snapshot. It is issued when a leader sends a snapshot that is ahead of
+// everything this server has applied.
+type RestoreSnapshot struct{ Snapshot Snapshot }
+
+// Durable is everything a server finds on disk when it starts. Log holds the
+// entries after Snapshot.Index (all of them when there is no snapshot). A
+// restarted server's state machine must first be restored from Snapshot; the
+// node then resumes delivering entries from Snapshot.Index+1.
 type Durable struct {
 	PersistState
-	Log []Entry
+	Snapshot Snapshot
+	Log      []Entry
 }
 
 // Clone returns a deep copy that shares no memory with d.
 func (d Durable) Clone() Durable {
 	d.Log = CloneEntries(d.Log)
+	d.Snapshot = d.Snapshot.Clone()
 	return d
 }
 
-func (Send) isAction()         {}
-func (PersistState) isAction() {}
-func (AppendLog) isAction()    {}
-func (Committed) isAction()    {}
+// Clone returns a copy that shares no memory with s.
+func (s Snapshot) Clone() Snapshot {
+	if s.Data != nil {
+		s.Data = append([]byte{}, s.Data...)
+	}
+	return s
+}
+
+func (Send) isAction()            {}
+func (PersistState) isAction()    {}
+func (AppendLog) isAction()       {}
+func (Committed) isAction()       {}
+func (SaveSnapshot) isAction()    {}
+func (RestoreSnapshot) isAction() {}
 
 // CloneEntries deep-copies entries, including their Data, keeping nil as nil.
 func CloneEntries(es []Entry) []Entry {
