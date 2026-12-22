@@ -134,22 +134,31 @@ func TestEveryCrashPoint(t *testing.T) {
 	t.Logf("tried %d crash points", points)
 }
 
-// The planted bug: acknowledge without syncing. The checks must catch it,
-// otherwise the passing tests above would prove nothing.
+// The planted bug: acknowledge without syncing. The safety checker itself
+// (not just the convergence check) must catch it, and the very same seeds must
+// pass when syncing is on, otherwise the failures say nothing about syncing.
 func TestSkippingTheSyncIsCaught(t *testing.T) {
 	caught := 0
 	for seed := uint64(1); seed <= 60; seed++ {
-		w, s := durableCluster(t, seed, 0.1, func(o *Options) { o.CrashRate = 0.003; o.NoSync = true })
-		chaos(w, seed, 20)
-		err := converge(w)
-		if s.Err != nil || err != nil {
+		run := func(noSync bool) (*Safety, error) {
+			w, s := durableCluster(t, seed, 0.1, func(o *Options) { o.CrashRate = 0.003; o.NoSync = noSync })
+			chaos(w, seed, 20)
+			return s, converge(w)
+		}
+		if s, err := run(false); s.Err != nil || err != nil {
+			t.Fatalf("seed %d fails even with syncing: safety=%v converge=%v", seed, s.Err, err)
+		}
+		if s, _ := run(true); s.Err != nil {
 			caught++
+			if caught == 1 {
+				t.Logf("first catch, seed %d: %v", seed, s.Err)
+			}
 		}
 	}
 	if caught == 0 {
 		t.Fatal("a server that never syncs went unnoticed in 60 seeds")
 	}
-	t.Logf("planted no-sync bug caught in %d of 60 seeds", caught)
+	t.Logf("planted no-sync bug flagged by the safety checker in %d of 60 seeds", caught)
 }
 
 func TestTornWritesAreDroppedOnRestart(t *testing.T) {

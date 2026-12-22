@@ -3,13 +3,15 @@ package wal
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/neelmawakar/quorumkv/internal/raft"
 )
 
 // File is a write-ahead log on disk.
 type File struct {
-	f *os.File
+	f      *os.File
+	failed error // after any write or sync error the file is unsafe to use
 }
 
 // Open reads path (creating it if absent), discards a torn tail, and returns
@@ -47,21 +49,52 @@ func Open(path string) (*File, raft.Durable, error) {
 		f.Close()
 		return nil, raft.Durable{}, err
 	}
+	// Make the file's existence durable too, or a power cut could lose it
+	// together with every record we later acknowledge.
+	if dir, err := os.Open(filepath.Dir(path)); err == nil {
+		err = dir.Sync()
+		dir.Close()
+		if err != nil {
+			f.Close()
+			return nil, raft.Durable{}, err
+		}
+	} else {
+		f.Close()
+		return nil, raft.Durable{}, err
+	}
 	return &File{f: f}, d, nil
 }
 
-// Write appends the action (not yet durable until Sync).
+// Write appends the action (not yet durable until Sync). After any error the
+// file refuses further use: a short write leaves a partial record that later
+// appends would bury mid-file.
 func (w *File) Write(a raft.Action) error {
+	if w.failed != nil {
+		return w.failed
+	}
 	b, err := Encode(a)
 	if err != nil {
-		return err
+		return err // nothing was written; the file is still fine
 	}
-	_, err = w.f.Write(b)
-	return err
+	if _, err := w.f.Write(b); err != nil {
+		w.failed = fmt.Errorf("wal: write failed, file unusable until reopened: %w", err)
+		return w.failed
+	}
+	return nil
 }
 
-// Sync makes everything written so far durable.
-func (w *File) Sync() error { return w.f.Sync() }
+// Sync makes everything written so far durable. A failed fsync is permanent:
+// retrying could report success without the data being on disk.
+func (w *File) Sync() error {
+	if w.failed != nil {
+		return w.failed
+	}
+	if err := w.f.Sync(); err != nil {
+		w.failed = fmt.Errorf("wal: sync failed, file unusable until reopened: %w", err)
+		return w.failed
+	}
+	return nil
+}
 
 // Close closes the file.
 func (w *File) Close() error { return w.f.Close() }

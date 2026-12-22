@@ -4,6 +4,7 @@
 // File layout: a 5-byte header ("QKVW" and a version byte), then records:
 //
 //	length  uint32  bytes in kind+payload
+//	lencrc  uint32  CRC-32C of the length field alone
 //	crc     uint32  CRC-32C of kind+payload
 //	kind    byte    1 = state, 2 = log append
 //	payload
@@ -11,8 +12,13 @@
 // Recovery replays records in order. A record that is cut short, or whose
 // checksum fails with nothing valid after it, is a torn write from a crash:
 // it and everything after it is discarded. A checksum failure followed by more
-// well-formed data cannot be a torn tail (a crash only damages the end), so it
-// is reported as corruption instead of silently losing acknowledged entries.
+// well-formed record cannot be a torn tail (a crash only damages the end), so
+// it is reported as corruption instead of silently losing acknowledged
+// entries. Assumptions: a sync batch reaches disk in order (a later record is
+// never kept while an earlier one of the same batch is lost), and no record's
+// data contains a complete, valid record of its own that a torn tail could
+// expose. If either is false the result is a refusal to start, never silent
+// data loss.
 package wal
 
 import (
@@ -71,6 +77,7 @@ func Encode(a raft.Action) ([]byte, error) {
 		return nil, fmt.Errorf("wal: record of %d bytes is too large", len(body))
 	}
 	out := binary.BigEndian.AppendUint32(nil, uint32(len(body)))
+	out = binary.BigEndian.AppendUint32(out, crc32.Checksum(out, castagnoli))
 	out = binary.BigEndian.AppendUint32(out, crc32.Checksum(body, castagnoli))
 	return append(out, body...), nil
 }
@@ -93,9 +100,9 @@ func Recover(data []byte) (d raft.Durable, valid int, err error) {
 	for pos < len(data) {
 		body, next, ok := frame(data, pos)
 		if !ok {
-			// Torn, unless valid-looking records follow.
-			if resyncs(data, pos) {
-				return d, pos, fmt.Errorf("%w: bad record at offset %d is followed by more data", ErrCorrupt, pos)
+			// Torn, unless a valid record exists anywhere after it.
+			if off := resyncs(data, pos); off >= 0 {
+				return d, pos, fmt.Errorf("%w: bad record at offset %d, valid record at %d", ErrCorrupt, pos, off)
 			}
 			return d, pos, nil
 		}
@@ -107,35 +114,43 @@ func Recover(data []byte) (d raft.Durable, valid int, err error) {
 	return d, pos, nil
 }
 
-// frame returns the body of the record at pos if it is complete and checksums.
-func frame(data []byte, pos int) (body []byte, next int, ok bool) {
-	if len(data)-pos < 8 {
-		return nil, 0, false
+const headLen = 12
+
+// header reports the body length if the 12-byte record header at pos is intact.
+func header(data []byte, pos int) (n int, ok bool) {
+	if len(data)-pos < headLen {
+		return 0, false
 	}
-	n := int(binary.BigEndian.Uint32(data[pos:]))
-	if n < 1 || n > maxRecord || len(data)-pos-8 < n {
-		return nil, 0, false
+	if crc32.Checksum(data[pos:pos+4], castagnoli) != binary.BigEndian.Uint32(data[pos+4:]) {
+		return 0, false
 	}
-	body = data[pos+8 : pos+8+n]
-	if crc32.Checksum(body, castagnoli) != binary.BigEndian.Uint32(data[pos+4:]) {
-		return nil, 0, false
-	}
-	return body, pos + 8 + n, true
+	n = int(binary.BigEndian.Uint32(data[pos:]))
+	return n, n >= 1 && n <= maxRecord
 }
 
-// resyncs reports whether a complete, checksummed record exists after the bad
-// one at pos. Only the record's own claimed length is used to skip it; if that
-// length is itself garbage, the record is judged torn.
-func resyncs(data []byte, pos int) bool {
-	if len(data)-pos < 8 {
-		return false
+// frame returns the body of the record at pos if it is complete and checksums.
+func frame(data []byte, pos int) (body []byte, next int, ok bool) {
+	n, ok := header(data, pos)
+	if !ok || len(data)-pos-headLen < n {
+		return nil, 0, false
 	}
-	n := int(binary.BigEndian.Uint32(data[pos:]))
-	if n < 1 || n > maxRecord || len(data)-pos-8 < n {
-		return false
+	body = data[pos+headLen : pos+headLen+n]
+	if crc32.Checksum(body, castagnoli) != binary.BigEndian.Uint32(data[pos+8:]) {
+		return nil, 0, false
 	}
-	_, _, ok := frame(data, pos+8+n)
-	return ok
+	return body, pos + headLen + n, true
+}
+
+// resyncs looks past the bad record at pos for any complete, checksummed
+// record and returns its offset, or -1. The length-field checksum makes the
+// scan cheap: only offsets with a valid header are examined further.
+func resyncs(data []byte, pos int) int {
+	for off := pos + 1; off+headLen < len(data); off++ {
+		if _, _, ok := frame(data, off); ok {
+			return off
+		}
+	}
+	return -1
 }
 
 func apply(d *raft.Durable, body []byte) error {
@@ -145,7 +160,7 @@ func apply(d *raft.Durable, body []byte) error {
 		d.Term, d.VotedFor = raft.Term(r.u64()), raft.ID(r.u64())
 	case kindAppend:
 		after, count := raft.Index(r.u64()), int(r.u32())
-		if int(after) > len(d.Log) {
+		if uint64(after) > uint64(len(d.Log)) || count > len(r.b) {
 			return fmt.Errorf("append after %d but log has %d entries", after, len(d.Log))
 		}
 		var es []raft.Entry

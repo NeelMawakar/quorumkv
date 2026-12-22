@@ -2,7 +2,9 @@ package wal
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -143,13 +145,60 @@ func TestCorruptionInTheMiddleIsAnError(t *testing.T) {
 	acts, _ := script()
 	data, ends := build(t, acts)
 	for rec := 0; rec < len(acts)-1; rec++ {
-		for off := ends[rec] + 4; off < ends[rec+1]; off++ { // crc and body, not the length field
+		for off := ends[rec]; off < ends[rec+1]; off++ { // every byte: length, checksums and body
 			b := append([]byte(nil), data...)
 			b[off] ^= 0x40
 			if _, _, err := Recover(b); !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("flip in record %d at %d: err = %v", rec, off, err)
 			}
 		}
+	}
+}
+
+// Two adjacent damaged records, then intact ones: still not a torn tail.
+func TestTwoBadRecordsBeforeGoodOnesIsAnError(t *testing.T) {
+	acts, _ := script()
+	data, ends := build(t, acts)
+	data[ends[1]+2] ^= 0x10
+	data[ends[2]+2] ^= 0x10
+	if _, _, err := Recover(data); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestHugeAfterWithValidChecksumIsRejectedNotPanicked(t *testing.T) {
+	for _, after := range []raft.Index{1 << 63, 1<<64 - 1, 1} {
+		bad, _ := Encode(raft.AppendLog{After: after})
+		if _, _, err := Recover(append(append([]byte(nil), Header...), bad...)); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("after=%d: %v", after, err)
+		}
+	}
+	// A count far larger than the record can hold.
+	good, _ := Encode(raft.AppendLog{After: 0, Entries: []raft.Entry{ent(1, 1, "x")}})
+	b := append([]byte(nil), good...)
+	// count lives after kind(1)+after(8) in the body: header 12 + 9.
+	b[12+9], b[12+10], b[12+11], b[12+12] = 0xff, 0xff, 0xff, 0xff
+	binary.BigEndian.PutUint32(b[8:], crc32.Checksum(b[12:], castagnoli)) // re-seal the checksum
+	if _, _, err := Recover(append(append([]byte(nil), Header...), b...)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("huge count: %v", err)
+	}
+}
+
+func TestFileRefusesUseAfterAWriteError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal")
+	w, _, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.f.Close() // makes the next write fail
+	if err := w.Write(raft.PersistState{Term: 1}); err == nil {
+		t.Fatal("write on a closed file succeeded")
+	}
+	if err := w.Write(raft.PersistState{Term: 2}); err == nil {
+		t.Fatal("file accepted a write after a failure")
+	}
+	if err := w.Sync(); err == nil {
+		t.Fatal("file synced after a failure")
 	}
 }
 
@@ -176,7 +225,7 @@ func TestStructurallyInvalidRecordIsCorrupt(t *testing.T) {
 }
 
 func TestHugeLengthFieldIsTreatedAsTornNotAllocated(t *testing.T) {
-	data := append(append([]byte(nil), Header...), 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 1)
+	data := append(append([]byte(nil), Header...), 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 1)
 	d, valid, err := Recover(data)
 	if err != nil || valid != len(Header) || len(d.Log) != 0 {
 		t.Fatalf("valid=%d err=%v", valid, err)
@@ -255,7 +304,7 @@ func TestOpenRefusesCorruptFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "wal")
 	acts, _ := script()
 	data, ends := build(t, acts)
-	data[ends[1]+9] ^= 1
+	data[ends[1]+13] ^= 1
 	os.WriteFile(path, data, 0o600)
 	if _, _, err := Open(path); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("err = %v", err)

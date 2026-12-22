@@ -2,7 +2,7 @@
 
 A distributed key-value database in Go that stays correct while its servers crash, stall and lose contact with each other. It implements the Raft consensus algorithm from scratch, and a simulator that tries to break it.
 
-**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; durability of the log (a write-ahead log with torn-write recovery) is next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; the key-value store is next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -27,7 +27,11 @@ Stack: Go, with a small TypeScript replay viewer.
 
 ## Simulator
 
-`internal/sim` runs a cluster on a virtual clock. One seed decides message delay, loss, duplication and the fault schedule; crashes keep a server's simulated disk (term, vote and log) and lose its in-flight messages; partitions drop messages between groups. Every event is traced, and `World.Digest()` hashes the trace: equal digests mean identical runs. The simulated disk is an in-memory copy that is always written whole and in order; torn writes and the write-ahead log arrive with the Durability item.
+`internal/sim` runs a cluster on a virtual clock. One seed decides message delay, loss, duplication and the fault schedule; crashes keep a server's simulated disk (term, vote and log) and lose its in-flight messages; partitions drop messages between groups. Every event is traced, and `World.Digest()` hashes the trace: equal digests mean identical runs. The simulated disk is a byte file in WAL format. Writes sit in an unsynced buffer; the simulator syncs before every message leaves a server and at the end of a step. A crash keeps only a random prefix of unsynced bytes, sometimes with garbled last bytes (a partly written sector). `Options.CrashRate` and `Options.CrashAt` crash a server before any individual action, so a crash can fall between a log write and the acknowledgement that depends on it.
+
+### Write-ahead log
+
+`internal/wal` stores `PersistState` and `AppendLog` actions as records of `length, CRC-32C of the length, CRC-32C of the body, kind, payload` after a versioned header. Recovery replays records; a cut-off or checksum-failing record at the very end is a torn write and is dropped (and truncated away before new appends). If a valid record exists anywhere after the bad one, a crash cannot be the cause (assuming a sync batch reaches disk in order), so recovery reports `ErrCorrupt` instead of silently losing entries. `wal.File` fsyncs the directory on creation and refuses further use after any write or sync error. `wal.Open` gives the same behaviour on a real file; the real cluster item will use it. `go test ./internal/wal` cuts a valid log at every byte offset and flips every byte, and `go test ./internal/wal -fuzz FuzzRecover` fuzzes recovery.
 
 ### Safety checks
 
