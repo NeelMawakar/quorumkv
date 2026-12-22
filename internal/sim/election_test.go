@@ -11,7 +11,7 @@ import (
 // are randomized but the whole run still follows from the world's seed.
 func electionFactory(seed uint64, peers []raft.ID) Factory {
 	incarnation := map[raft.ID]uint64{}
-	return func(id raft.ID, d raft.PersistState) Process {
+	return func(id raft.ID, d raft.Durable) Process {
 		incarnation[id]++
 		r := rand.New(rand.NewPCG(seed^uint64(id)<<32, incarnation[id]))
 		n, err := raft.New(raft.Config{ID: id, Peers: peers, Durable: d, Rand: r.IntN})
@@ -152,7 +152,7 @@ func TestLeaderCrashTriggersNewLeaderInHigherTerm(t *testing.T) {
 func TestCheckerCatchesTwoLeadersInOneTerm(t *testing.T) {
 	ids := []raft.ID{1, 2}
 	w, _ := NewWorld(Options{Seed: 1, IDs: ids, MinDelay: 1, MaxDelay: 1,
-		New: func(id raft.ID, d raft.PersistState) Process {
+		New: func(id raft.ID, d raft.Durable) Process {
 			n, _ := raft.New(raft.Config{ID: id, Peers: []raft.ID{id}, ElectionTimeout: 4, HeartbeatInterval: 1})
 			return n
 		}})

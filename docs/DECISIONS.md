@@ -25,6 +25,24 @@ A server whose timer fires first asks peers whether they would vote, without cha
 `sim.ElectionSafety` records the leader of each term as it appears and fails on a second one. Over 300 seeds with 10% loss, 5% duplication, random partitions, crashes and restarts it holds, and every healed cluster ends with exactly one leader. To check the checker, I temporarily (one-off manual mutations, not reproducible from the repo) removed the one-vote-per-term rule (caught at seed 2) and removed pre-vote (caught by the isolation test); both changes were reverted.
 
 ## Known limits (from review)
-- Pre-vote rejections carry the candidate's hypothetical term, not the voter's, so a stale pre-candidate learns of newer terms only from heartbeats or real votes. Liveness only; revisit with replication.
+- Pre-vote rejections carry the candidate's hypothetical term, not the voter's, so a stale pre-candidate learns of newer terms only from heartbeats or real votes. Liveness only; still open.
 - A follower keeps refusing pre-votes until its own timer fires, so failover after a leader crash can take up to about two timeouts. Not measured yet; the benchmark item will measure failover.
 - The simulator crashes only between steps, so persist-before-send ordering is guarded by unit tests, not by simulation. Crash-at-any-point arrives with the Durability item.
+
+## Replication: follower rules that tolerate reordered and duplicated messages
+The network may reorder and duplicate messages, so a follower never truncates just because an `Append` arrives: it skips entries that already match (same index and term) and truncates only at the first real conflict. It reports `MatchIndex = PrevLogIndex + len(Entries)`, the most that message proves, and caps its commit index at that same value, because entries beyond it may be a stale tail from an old leader. On the leader, a rejection moves `nextIndex` back to the follower's hint but never below `matchIndex+1`, so a delayed rejection cannot undo progress. Trade-off: a follower with a long stale tail keeps it until a conflicting entry arrives; that is allowed by the paper and harmless.
+
+## Replication: a no-op on every election, and counting only current-term entries
+A leader commits an index only if a majority stores it *and* the entry is from the leader's own term (paper section 5.4.2, figure 8). To commit older entries promptly, every new leader appends an empty entry (`Data == nil`) in its term. Client commands with empty data are normalised to `[]byte{}` so they are not mistaken for it. Trade-off: one extra log entry per election, which the state machine must ignore.
+
+## Replication: log writes are actions, and the simulated disk copies them
+`AppendLog{After, Entries}` ("drop everything after `After`, then append") is ordered before the `Send` that acknowledges it, exactly like `PersistState`. The simulator's disk keeps its own copy and a restarted server gets a clone, so no memory is shared between a node and its "disk". Until the Durability item the disk is whole-or-nothing; crashes only happen between steps.
+
+## Replication: fast backtracking
+A rejection carries a hint: the follower's log length + 1 if it is too short, otherwise the first index of the conflicting term (Ongaro's thesis, section 3.5 optimisation). Trade-off: slightly more code than decrementing one at a time; a follower that is far behind catches up in one round trip per conflicting term, not per entry.
+
+## Replication: what the simulation does and does not prove
+Over 60 seeds of five servers with loss, duplication, partitions, crashes and concurrent proposals, no safety property was violated and all servers converged (command: `go test -race ./internal/sim -run ReplicationSafety -v`). To check the checker, I temporarily (manual, not reproducible from the repo) (a) let a leader commit old-term entries by counting replicas and (b) removed the cap on a follower's commit index: the random simulation did **not** notice either, because they need a specific rare interleaving, so those two are guarded by unit tests (`TestLeaderDoesNotCommitOldTermEntryByCounting`, `TestCommitIsCappedAtLastNewEntry`) that fail under the mutations. Removing the skip-matching-entries rule (always truncate) was caught by the convergence check, not by a safety property. The linearizability item adds a stronger end-to-end check.
+
+## Replication: review findings fixed
+An independent review found: a follower's commit index could move backwards on a stale message (now monotonic, with a test and a checker rule); a duplicated rejection or acknowledgement pushed `nextIndex` back or caused a resend (replies now echo `PrevLogIndex`; only the rejection of the outstanding request counts, and an acknowledgement that teaches nothing is ignored); entry bytes were shared between the caller, log, messages and disk (now copied at each boundary; the earlier aliasing test was vacuous and now mutates bytes). The checker also gained commit-index monotonicity and "applied entries are exactly the committed prefix". Not changed: the simulator's disk write copies the log tail on each write, which is slow but correct.

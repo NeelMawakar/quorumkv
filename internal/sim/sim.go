@@ -23,7 +23,7 @@ type Process interface {
 
 // Factory builds a fresh process for a server. durable is what the server's
 // disk held when it (re)started: the zero value on first boot.
-type Factory func(id raft.ID, durable raft.PersistState) Process
+type Factory func(id raft.ID, durable raft.Durable) Process
 
 // Options configure the simulated environment. All delays are in ticks.
 type Options struct {
@@ -71,7 +71,8 @@ func (q *queue) Pop() any {
 
 type server struct {
 	proc    Process
-	durable raft.PersistState // the simulated disk
+	durable raft.Durable // the simulated disk
+	applied []raft.Entry // entries this incarnation's state machine has received
 	up      bool
 	gen     int
 }
@@ -111,7 +112,7 @@ func NewWorld(o Options) (*World, error) {
 	}
 	sort.Slice(w.ids, func(i, j int) bool { return w.ids[i] < w.ids[j] })
 	for _, id := range w.ids {
-		w.servers[id] = &server{proc: o.New(id, raft.PersistState{}), up: true}
+		w.servers[id] = &server{proc: o.New(id, raft.Durable{}), up: true}
 		w.schedule(item{at: 1, to: id, tick: true})
 	}
 	return w, nil
@@ -129,7 +130,10 @@ func (w *World) Process(id raft.ID) Process {
 }
 
 // Durable returns what a server's disk holds.
-func (w *World) Durable(id raft.ID) raft.PersistState { return w.servers[id].durable }
+func (w *World) Durable(id raft.ID) raft.Durable { return w.servers[id].durable }
+
+// Applied returns the committed entries the server's state machine has received since it last started.
+func (w *World) Applied(id raft.ID) []raft.Entry { return w.servers[id].applied }
 
 // IDs lists the servers in ascending order.
 func (w *World) IDs() []raft.ID { return append([]raft.ID(nil), w.ids...) }
@@ -187,7 +191,7 @@ func (w *World) Restart(id raft.ID) {
 	if s.up {
 		return
 	}
-	s.up, s.proc = true, w.opt.New(id, s.durable)
+	s.up, s.proc, s.applied = true, w.opt.New(id, s.durable.Clone()), nil
 	w.log("restart %d term=%d vote=%d", id, s.durable.Term, s.durable.VotedFor)
 	w.schedule(item{at: w.now + 1, to: id, tick: true})
 }
@@ -229,7 +233,16 @@ func (w *World) apply(id raft.ID, s *server, acts []raft.Action) {
 	for _, a := range acts {
 		switch a := a.(type) {
 		case raft.PersistState:
-			s.durable = a
+			s.durable.PersistState = a
+		case raft.AppendLog:
+			// The simulated disk keeps its own copy: later mutation of the
+			// node's memory must not change what is "on disk".
+			if int(a.After) > len(s.durable.Log) {
+				panic(fmt.Sprintf("sim: server %d wrote log after %d but disk ends at %d", id, a.After, len(s.durable.Log)))
+			}
+			s.durable.Log = append(s.durable.Log[:a.After], raft.CloneEntries(a.Entries)...)
+		case raft.Committed:
+			s.applied = append(s.applied, raft.CloneEntries(a.Entries)...)
 		case raft.Send:
 			w.send(a.Msg)
 		}
@@ -253,6 +266,20 @@ func (w *World) send(m raft.Message) {
 		d := w.opt.MinDelay + w.rng.IntN(w.opt.MaxDelay-w.opt.MinDelay+1)
 		w.schedule(item{at: w.now + int64(d), to: m.To, msg: m})
 	}
+}
+
+// Do hands an event (for example a client proposal) to a live server and
+// carries out the actions it returns. It reports false if the server is down.
+func (w *World) Do(id raft.ID, ev raft.Event) bool {
+	s := w.servers[id]
+	if s == nil || !s.up {
+		return false
+	}
+	w.apply(id, s, s.proc.Step(ev))
+	if w.Observe != nil {
+		w.Observe(w)
+	}
+	return true
 }
 
 // Inject delivers a message as if the network had carried it, after the usual

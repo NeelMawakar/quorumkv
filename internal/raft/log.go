@@ -28,6 +28,9 @@ func (l *Log) LastTerm() Term {
 
 // Append adds an entry at the next index and returns it.
 func (l *Log) Append(t Term, data []byte) Entry {
+	if data != nil {
+		data = append([]byte{}, data...) // the caller may reuse its buffer
+	}
 	e := Entry{Term: t, Index: l.LastIndex() + 1, Data: data}
 	l.entries = append(l.entries, e)
 	return e
@@ -42,4 +45,37 @@ func (l *Log) UpToDate(lastTerm Term, lastIndex Index) bool {
 		return lastTerm > mine
 	}
 	return lastIndex >= l.LastIndex()
+}
+
+// Entries returns a copy of entries from..to inclusive, at most max of them.
+func (l *Log) Entries(from, to Index, max int) []Entry {
+	if from < 1 {
+		from = 1
+	}
+	if to > l.LastIndex() {
+		to = l.LastIndex()
+	}
+	if from > to {
+		return nil
+	}
+	if int(to-from)+1 > max {
+		to = from + Index(max) - 1
+	}
+	return CloneEntries(l.entries[from-1 : to])
+}
+
+// Truncate drops every entry after index i.
+func (l *Log) Truncate(i Index) {
+	if i < l.LastIndex() {
+		l.entries = l.entries[:i]
+	}
+}
+
+// FirstIndexOfTerm returns the lowest index whose entry has term t, scanning
+// back from index from; it is used to give a rejected leader a fast hint.
+func (l *Log) FirstIndexOfTerm(t Term, from Index) Index {
+	for from > 1 && l.entries[from-2].Term == t {
+		from--
+	}
+	return from
 }
