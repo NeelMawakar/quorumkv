@@ -152,10 +152,15 @@ type session struct {
 type Machine struct {
 	data     map[string][]byte
 	sessions map[uint64]session
+	applied  raft.Index // the last log index fed to Apply (or restored)
 
 	// NoSessions is a planted bug for testing the checkers: the machine runs
 	// every repeated command again. Never set it outside tests.
 	NoSessions bool
+	// SnapshotWithoutSessions is a planted bug: Snapshot leaves the session
+	// table out, so a server restored from it forgets which retries it has
+	// already run. Never set it outside tests.
+	SnapshotWithoutSessions bool
 }
 
 // New returns an empty machine.
@@ -178,6 +183,7 @@ type Applied struct {
 func (m *Machine) Apply(entries []raft.Entry) []Applied {
 	var out []Applied
 	for _, e := range entries {
+		m.applied = e.Index
 		if len(e.Data) == 0 {
 			continue
 		}
@@ -272,4 +278,137 @@ func (m *Machine) Digest() uint64 {
 		fmt.Fprintf(h, "s%d:%d:%v,%x,%v,%v,%v;", c, s.seq, s.result.Found, s.result.Value, s.result.OK, s.result.Stale, s.result.Invalid)
 	}
 	return h.Sum64()
+}
+
+// AppliedIndex is the log index of the last entry applied, or covered by the
+// snapshot the machine was restored from.
+func (m *Machine) AppliedIndex() raft.Index { return m.applied }
+
+const snapshotVersion = 1
+
+// Snapshot serialises the whole state, including the session table (a server
+// restored from a snapshot must still recognise retries of commands the
+// snapshot covers) and the index it stands for. The encoding is canonical:
+// keys and clients are sorted, so equal states give equal bytes.
+//
+//	version | applied | keys: count, (len key, len value, value)* | sessions: count, (client, seq, flags, len value, value)*
+func (m *Machine) Snapshot() []byte {
+	b := []byte{snapshotVersion}
+	b = binary.AppendUvarint(b, uint64(m.applied))
+	keys := make([]string, 0, len(m.data))
+	for k := range m.data {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	b = binary.AppendUvarint(b, uint64(len(keys)))
+	for _, k := range keys {
+		b = binary.AppendUvarint(b, uint64(len(k)))
+		b = append(b, k...)
+		b = binary.AppendUvarint(b, uint64(len(m.data[k])))
+		b = append(b, m.data[k]...)
+	}
+	var clients []uint64
+	if !m.SnapshotWithoutSessions {
+		for c := range m.sessions {
+			clients = append(clients, c)
+		}
+	}
+	sort.Slice(clients, func(i, j int) bool { return clients[i] < clients[j] })
+	b = binary.AppendUvarint(b, uint64(len(clients)))
+	for _, c := range clients {
+		s := m.sessions[c]
+		var flags byte
+		for i, f := range []bool{s.result.Found, s.result.OK, s.result.Stale, s.result.Invalid, s.result.Value != nil} {
+			if f {
+				flags |= 1 << i
+			}
+		}
+		b = binary.AppendUvarint(b, c)
+		b = binary.AppendUvarint(b, s.seq)
+		b = append(b, flags)
+		b = binary.AppendUvarint(b, uint64(len(s.result.Value)))
+		b = append(b, s.result.Value...)
+	}
+	return b
+}
+
+// ErrBadSnapshot is returned by Restore for bytes Snapshot could not have produced.
+var ErrBadSnapshot = errors.New("kv: malformed snapshot")
+
+// Restore replaces the machine's state with a snapshot. Anything that is not
+// exactly what Snapshot writes (wrong version, truncated, trailing bytes,
+// unsorted or repeated keys) is refused and leaves the machine unchanged.
+func (m *Machine) Restore(b []byte) error {
+	if len(b) == 0 || b[0] != snapshotVersion {
+		return ErrBadSnapshot
+	}
+	b = b[1:]
+	var ok bool
+	var applied, n uint64
+	if applied, b, ok = canonical(b); !ok {
+		return ErrBadSnapshot
+	}
+	field := func() ([]byte, bool) { // a length-prefixed byte string
+		l, rest, ok := canonical(b)
+		if !ok || l > maxField*4 || l > uint64(len(rest)) {
+			return nil, false
+		}
+		b = rest[l:]
+		return rest[:l], true
+	}
+	if n, b, ok = canonical(b); !ok || n > uint64(len(b)) {
+		return ErrBadSnapshot
+	}
+	data := make(map[string][]byte, n)
+	prev := ""
+	for i := uint64(0); i < n; i++ {
+		k, ok1 := field()
+		v, ok2 := field()
+		if !ok1 || !ok2 || (i > 0 && string(k) <= prev) {
+			return ErrBadSnapshot
+		}
+		prev = string(k)
+		data[prev] = nonNil(v)
+	}
+	if n, b, ok = canonical(b); !ok || n > uint64(len(b)) {
+		return ErrBadSnapshot
+	}
+	sessions := make(map[uint64]session, n)
+	var last uint64
+	for i := uint64(0); i < n; i++ {
+		var c, seq uint64
+		if c, b, ok = canonical(b); !ok || c == 0 || (i > 0 && c <= last) {
+			return ErrBadSnapshot
+		}
+		if seq, b, ok = canonical(b); !ok || seq == 0 || len(b) == 0 || b[0] >= 1<<5 {
+			return ErrBadSnapshot
+		}
+		flags := b[0]
+		b = b[1:]
+		v, ok := field()
+		if !ok || (flags&16 == 0 && len(v) != 0) {
+			return ErrBadSnapshot
+		}
+		last = c
+		res := Result{Found: flags&1 != 0, OK: flags&2 != 0, Stale: flags&4 != 0, Invalid: flags&8 != 0}
+		if flags&16 != 0 {
+			res.Value = nonNil(v)
+		}
+		sessions[c] = session{seq: seq, result: res}
+	}
+	if len(b) != 0 {
+		return ErrBadSnapshot
+	}
+	m.data, m.sessions, m.applied = data, sessions, raft.Index(applied)
+	return nil
+}
+
+// canonical is uvarint that refuses padded encodings (such as 0xec 0x00 for
+// 108), so a snapshot has exactly one byte representation.
+func canonical(b []byte) (uint64, []byte, bool) {
+	v, rest, ok := uvarint(b)
+	if !ok || len(b)-len(rest) != len(binary.AppendUvarint(nil, v)) {
+		return 0, b, false
+	}
+	return v, rest, true
 }
