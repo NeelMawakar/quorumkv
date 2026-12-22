@@ -30,10 +30,12 @@ type view struct {
 type Safety struct {
 	Err error
 
-	leaders   map[raft.Term]raft.ID
-	committed map[raft.Index]raft.Entry
-	ledLogs   map[raft.Term][]raft.Entry // the leader's log as last seen
-	steps     int
+	leaders    map[raft.Term]raft.ID
+	committed  map[raft.Index]raft.Entry
+	ledLogs    map[raft.Term][]raft.Entry // the leader's log as last seen
+	steps      int
+	lastCommit map[raft.ID]raft.Index
+	procs      map[raft.ID]Process // to notice restarts
 }
 
 // Attach installs the checker as the world's observer.
@@ -41,6 +43,8 @@ func (c *Safety) Attach(w *World) {
 	c.leaders = map[raft.Term]raft.ID{}
 	c.committed = map[raft.Index]raft.Entry{}
 	c.ledLogs = map[raft.Term][]raft.Entry{}
+	c.lastCommit = map[raft.ID]raft.Index{}
+	c.procs = map[raft.ID]Process{}
 	w.Observe = func(w *World) {
 		var vs []view
 		for _, id := range w.IDs() {
@@ -50,10 +54,45 @@ func (c *Safety) Attach(w *World) {
 			}
 		}
 		c.steps++
-		if err := c.Check(vs); err != nil && c.Err == nil {
+		err := c.Check(vs)
+		for _, id := range w.IDs() {
+			if p := w.Process(id); p == nil || c.procs[id] != p {
+				delete(c.lastCommit, id) // a restarted server legitimately starts again at 0
+				c.procs[id] = p
+			}
+		}
+		for _, v := range vs {
+			if err == nil {
+				err = c.CheckServer(v.id, v.commit, w.Applied(v.id))
+			}
+		}
+		if err != nil && c.Err == nil {
 			c.Err = fmt.Errorf("t=%d: %w", w.Now(), err)
 		}
 	}
+}
+
+// CheckServer checks, for one live server, that its commit index never moves
+// backwards and that the entries handed to its state machine are exactly the
+// committed log's prefix: in order, with no gaps, no repeats and nothing
+// beyond its commit index.
+func (c *Safety) CheckServer(id raft.ID, commit raft.Index, applied []raft.Entry) error {
+	if last, ok := c.lastCommit[id]; ok && commit < last {
+		return fmt.Errorf("server %d commit index fell from %d to %d", id, last, commit)
+	}
+	c.lastCommit[id] = commit
+	if raft.Index(len(applied)) > commit {
+		return fmt.Errorf("server %d applied %d entries but its commit index is %d", id, len(applied), commit)
+	}
+	for i, e := range applied {
+		if e.Index != raft.Index(i+1) {
+			return fmt.Errorf("server %d applied index %d at position %d", id, e.Index, i+1)
+		}
+		if ref, ok := c.committed[e.Index]; ok && !same(ref, e) {
+			return fmt.Errorf("server %d applied %v but index %d committed as %v", id, e, e.Index, ref)
+		}
+	}
+	return nil
 }
 
 // Steps is how many observations the checker has made; tests use it to be

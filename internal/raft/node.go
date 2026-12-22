@@ -200,7 +200,7 @@ func (n *Node) appendLocal(data []byte) []Action {
 	after := n.log.LastIndex()
 	e := n.log.Append(n.term, data)
 	n.matchIndex[n.cfg.ID] = e.Index
-	out := []Action{AppendLog{After: after, Entries: []Entry{e}}}
+	out := []Action{AppendLog{After: after, Entries: CloneEntries([]Entry{e})}}
 	out = append(out, n.advanceCommit()...)
 	return append(out, n.replicateAll()...)
 }
@@ -344,7 +344,7 @@ func (n *Node) handleVoteReply(m Message) []Action {
 
 // handleAppend is the follower side of log replication (paper figure 2).
 func (n *Node) handleAppend(m Message) []Action {
-	reply := Message{Kind: MsgAppendReply, From: n.cfg.ID, To: m.From, Term: n.term}
+	reply := Message{Kind: MsgAppendReply, From: n.cfg.ID, To: m.From, Term: n.term, PrevLogIndex: m.PrevLogIndex}
 	if m.Term < n.term {
 		return []Action{Send{reply}} // stale leader: our higher term tells it to step down
 	}
@@ -373,16 +373,16 @@ func (n *Node) handleAppend(m Message) []Action {
 		}
 		after := e.Index - 1
 		n.log.Truncate(after)
-		rest := append([]Entry(nil), m.Entries[i:]...)
+		rest := CloneEntries(m.Entries[i:])
 		n.log.entries = append(n.log.entries, rest...)
-		out = append(out, AppendLog{After: after, Entries: rest})
+		out = append(out, AppendLog{After: after, Entries: CloneEntries(rest)})
 		break
 	}
 	match := m.PrevLogIndex + Index(len(m.Entries))
 	// Only entries covered by this message are known to equal the leader's;
 	// anything beyond may be a stale tail from an older term.
-	if m.LeaderCommit > n.commitIndex {
-		n.commitIndex = min(m.LeaderCommit, match)
+	if c := min(m.LeaderCommit, match); c > n.commitIndex {
+		n.commitIndex = c // never moves backwards, even if a stale message arrives
 	}
 	out = append(out, n.advanceCommit()...)
 	reply.Granted, reply.MatchIndex = true, match
@@ -395,18 +395,23 @@ func (n *Node) handleAppendReply(m Message) []Action {
 	}
 	p := m.From
 	if m.Granted {
-		if m.MatchIndex > n.matchIndex[p] {
-			n.matchIndex[p] = m.MatchIndex
+		if m.MatchIndex <= n.matchIndex[p] {
+			return nil // duplicate or stale acknowledgement: nothing learned
 		}
-		n.nextIndex[p] = max(n.nextIndex[p], n.matchIndex[p]+1)
+		n.matchIndex[p] = m.MatchIndex
+		n.nextIndex[p] = max(n.nextIndex[p], m.MatchIndex+1)
 		out := n.advanceCommit()
 		if n.nextIndex[p] <= n.log.LastIndex() {
 			out = append(out, n.replicateTo(p)) // more to send: keep the pipe moving
 		}
 		return out
 	}
-	// Rejected: back up to the follower's hint, but never below what it has
-	// already proven it holds (a delayed rejection must not undo progress).
+	// Rejected. Act only on the rejection of the request we are currently
+	// waiting on: a duplicate or delayed one would otherwise push nextIndex
+	// back again and multiply retransmissions.
+	if m.PrevLogIndex != n.nextIndex[p]-1 {
+		return nil
+	}
 	next := min(n.nextIndex[p]-1, m.Hint)
 	n.nextIndex[p] = max(next, n.matchIndex[p]+1, 1)
 	return []Action{n.replicateTo(p)}

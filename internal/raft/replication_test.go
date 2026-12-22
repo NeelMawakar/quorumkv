@@ -232,7 +232,7 @@ func TestLeaderDoesNotCommitOldTermEntryByCounting(t *testing.T) {
 
 func TestLeaderBacksUpOnRejectionAndResendsInBatches(t *testing.T) {
 	n, _ := leaderOf3(t, entries(1, 1, 1, 1, 1), 2) // log of 6 with the no-op
-	acts := n.Step(Recv{Message{Kind: MsgAppendReply, From: 2, To: 1, Term: 2, Hint: 1}})
+	acts := n.Step(Recv{Message{Kind: MsgAppendReply, From: 2, To: 1, Term: 2, PrevLogIndex: 5, Hint: 1}})
 	m := acts[0].(Send).Msg
 	if m.PrevLogIndex != 0 || len(m.Entries) != 3 { // MaxBatch is 3
 		t.Fatalf("retry %+v", m)
@@ -255,9 +255,11 @@ func TestLeaderBacksUpOnRejectionAndResendsInBatches(t *testing.T) {
 func TestDelayedRejectionCannotUndoProgress(t *testing.T) {
 	n, _ := leaderOf3(t, entries(1, 1), 2)
 	n.Step(Recv{Message{Kind: MsgAppendReply, From: 2, To: 1, Term: 2, Granted: true, MatchIndex: 3}})
-	acts := n.Step(Recv{Message{Kind: MsgAppendReply, From: 2, To: 1, Term: 2, Hint: 1}})
-	if m := acts[0].(Send).Msg; m.PrevLogIndex != 3 {
-		t.Fatalf("regressed to prev %d", m.PrevLogIndex)
+	if acts := n.Step(Recv{Message{Kind: MsgAppendReply, From: 2, To: 1, Term: 2, PrevLogIndex: 1, Hint: 1}}); len(acts) != 0 {
+		t.Fatalf("a rejection of an old request caused action %+v", acts)
+	}
+	if n.nextIndex[2] != 4 {
+		t.Fatalf("nextIndex regressed to %d", n.nextIndex[2])
 	}
 }
 
@@ -311,6 +313,53 @@ func TestNewRejectsMalformedDurableLog(t *testing.T) {
 	for _, l := range bad {
 		if _, err := New(Config{ID: 1, Peers: []ID{1}, Durable: Durable{Log: l}}); err == nil {
 			t.Fatalf("accepted %+v", l)
+		}
+	}
+}
+
+func TestDuplicateRejectionIsIgnored(t *testing.T) {
+	n, _ := leaderOf3(t, entries(1, 1, 1), 2) // next[2] = 4, so prev = 3
+	rej := Recv{Message{Kind: MsgAppendReply, From: 2, To: 1, Term: 2, PrevLogIndex: 3, Hint: 2}}
+	if len(n.Step(rej)) != 1 || n.nextIndex[2] != 2 {
+		t.Fatalf("first rejection: next=%d", n.nextIndex[2])
+	}
+	if acts := n.Step(rej); len(acts) != 0 || n.nextIndex[2] != 2 {
+		t.Fatalf("duplicate rejection moved nextIndex to %d / acted %v", n.nextIndex[2], acts)
+	}
+}
+
+func TestDuplicateAckDoesNotResend(t *testing.T) {
+	n, _ := leaderOf3(t, nil, 2)
+	ack := Recv{Message{Kind: MsgAppendReply, From: 2, To: 1, Term: 2, Granted: true, MatchIndex: 1}}
+	n.Step(ack)
+	if acts := n.Step(ack); len(acts) != 0 {
+		t.Fatalf("duplicate ack caused %v", acts)
+	}
+}
+
+func TestCommitIndexNeverMovesBackwards(t *testing.T) {
+	n := nodeWithLog(t, 2, 1, entries(1, 1, 1, 1))
+	n.Step(appendMsg(1, 0, 0, 4, entries(1, 1, 1, 1)...))
+	if n.CommitIndex() != 4 {
+		t.Fatal("setup")
+	}
+	n.Step(appendMsg(1, 0, 0, 4, entries(1)...)) // old, short message with a high commit
+	if n.CommitIndex() != 4 {
+		t.Fatalf("commit index fell to %d", n.CommitIndex())
+	}
+}
+
+func TestLogOwnsItsBytes(t *testing.T) {
+	n, _ := leaderOf3(t, nil, 1)
+	buf := []byte("abc")
+	acts := n.Step(Propose{Data: buf})
+	buf[0] = 'X'
+	if string(n.log.entries[1].Data) != "abc" {
+		t.Fatal("log aliases the caller's buffer")
+	}
+	for _, a := range acts {
+		if al, ok := a.(AppendLog); ok && string(al.Entries[0].Data) != "abc" {
+			t.Fatal("persisted entry aliases the caller's buffer")
 		}
 	}
 }

@@ -240,9 +240,9 @@ func (w *World) apply(id raft.ID, s *server, acts []raft.Action) {
 			if int(a.After) > len(s.durable.Log) {
 				panic(fmt.Sprintf("sim: server %d wrote log after %d but disk ends at %d", id, a.After, len(s.durable.Log)))
 			}
-			s.durable.Log = append(s.durable.Log[:a.After:a.After], a.Entries...)
+			s.durable.Log = append(s.durable.Log[:a.After], raft.CloneEntries(a.Entries)...)
 		case raft.Committed:
-			s.applied = append(s.applied, a.Entries...)
+			s.applied = append(s.applied, raft.CloneEntries(a.Entries)...)
 		case raft.Send:
 			w.send(a.Msg)
 		}

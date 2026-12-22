@@ -131,7 +131,9 @@ func TestReplicationSafetyAcrossSeeds(t *testing.T) {
 			w.Restart(id)
 		}
 		w.RunUntil(w.Now() + 100)
-		propose(w, "final")
+		if !propose(w, "final") {
+			t.Fatalf("seed %d: no leader after healing", seed)
+		}
 		w.RunUntil(w.Now() + 300)
 		if s.Err != nil {
 			t.Fatalf("seed %d: %v", seed, s.Err)
@@ -184,7 +186,8 @@ func TestDiskIsNotAliasedToNodeMemory(t *testing.T) {
 	}
 	snapshot := fmt.Sprint(d)
 	n := w.Process(1).(*raft.Node)
-	n.Log().Truncate(0) // scribbling over memory must not touch the "disk"
+	n.Log().Entries(2, 2, 1)[0].Data[0] = 'Z' // a copy: must not change the log either
+	n.Log().Truncate(0)                       // scribbling over memory must not touch the "disk"
 	if fmt.Sprint(w.Durable(1).Log) != snapshot {
 		t.Fatal("disk shares memory with the node")
 	}
@@ -242,6 +245,24 @@ func TestCheckerCatchesViolations(t *testing.T) {
 		}
 		if err == nil || !contains(err.Error(), c.want) {
 			t.Errorf("%s: got %v, want an error mentioning %q", c.name, err, c.want)
+		}
+	}
+	// Per-server checks.
+	srv := freshSafety()
+	srv.lastCommit = map[raft.ID]raft.Index{}
+	srv.committed[1], srv.committed[2] = l1[0], l1[1]
+	if err := srv.CheckServer(1, 2, l1); err != nil {
+		t.Fatalf("healthy server flagged: %v", err)
+	}
+	for name, f := range map[string]func() error{
+		"commit regresses":    func() error { return srv.CheckServer(1, 1, l1[:1]) },
+		"applied past commit": func() error { return srv.CheckServer(2, 1, l1) },
+		"gap in applied":      func() error { return srv.CheckServer(3, 2, l1[1:]) },
+		"repeat in applied":   func() error { return srv.CheckServer(4, 2, []raft.Entry{l1[0], l1[0]}) },
+		"applied differs":     func() error { return srv.CheckServer(5, 2, []raft.Entry{l1[0], e(1, 2, "other")}) },
+	} {
+		if f() == nil {
+			t.Errorf("%s went unnoticed", name)
 		}
 	}
 	// And a healthy snapshot passes.

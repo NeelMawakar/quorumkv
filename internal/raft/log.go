@@ -28,6 +28,9 @@ func (l *Log) LastTerm() Term {
 
 // Append adds an entry at the next index and returns it.
 func (l *Log) Append(t Term, data []byte) Entry {
+	if data != nil {
+		data = append([]byte{}, data...) // the caller may reuse its buffer
+	}
 	e := Entry{Term: t, Index: l.LastIndex() + 1, Data: data}
 	l.entries = append(l.entries, e)
 	return e
@@ -58,7 +61,7 @@ func (l *Log) Entries(from, to Index, max int) []Entry {
 	if int(to-from)+1 > max {
 		to = from + Index(max) - 1
 	}
-	return append([]Entry(nil), l.entries[from-1:to]...)
+	return CloneEntries(l.entries[from-1 : to])
 }
 
 // Truncate drops every entry after index i.

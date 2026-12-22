@@ -148,9 +148,9 @@ type Durable struct {
 	Log []Entry
 }
 
-// Clone returns a copy that shares no memory with d.
+// Clone returns a deep copy that shares no memory with d.
 func (d Durable) Clone() Durable {
-	d.Log = append([]Entry(nil), d.Log...)
+	d.Log = CloneEntries(d.Log)
 	return d
 }
 
@@ -158,3 +158,15 @@ func (Send) isAction()         {}
 func (PersistState) isAction() {}
 func (AppendLog) isAction()    {}
 func (Committed) isAction()    {}
+
+// CloneEntries deep-copies entries, including their Data, keeping nil as nil.
+func CloneEntries(es []Entry) []Entry {
+	out := make([]Entry, len(es))
+	for i, e := range es {
+		out[i] = e
+		if e.Data != nil {
+			out[i].Data = append([]byte{}, e.Data...)
+		}
+	}
+	return out
+}
