@@ -52,6 +52,11 @@ type Options struct {
 	// hash at an index must equal every other's, so a snapshot that does not
 	// stand for exactly the committed prefix is caught (World.SMErr).
 	SnapshotEvery int
+	// ExternalState says the caller runs its own state machine and chooses
+	// what snapshots contain: the built-in hash check is off (the index
+	// bookkeeping stays) and SnapshotEvery must be 0. The caller sends
+	// raft.Compact itself through World.Do.
+	ExternalState bool
 	// NoSync is a planted bug for testing the checkers: servers acknowledge
 	// without syncing their log. It must make the safety checks fail.
 	NoSync bool
@@ -212,6 +217,10 @@ func (w *World) load(s *server, snap raft.Snapshot) {
 	if snap.Index == 0 {
 		return
 	}
+	if w.opt.ExternalState {
+		s.sm.index = snap.Index
+		return
+	}
 	idx, h, ok := decodeSM(snap.Data)
 	if !ok || idx != snap.Index {
 		w.smErr("snapshot at %d carries state for %d (valid=%v)", snap.Index, idx, ok)
@@ -222,6 +231,9 @@ func (w *World) load(s *server, snap raft.Snapshot) {
 }
 
 func (w *World) checkHash(i raft.Index, h uint64) {
+	if w.opt.ExternalState {
+		return
+	}
 	if want, ok := w.chain[i]; ok && want != h {
 		w.smErr("state hash at index %d is %x on one server and %x on another", i, want, h)
 	}
@@ -258,7 +270,7 @@ func chainHash(prev uint64, e raft.Entry) uint64 {
 // enough entries have been applied since the last snapshot.
 func (w *World) maybeCompact(id raft.ID) {
 	s := w.servers[id]
-	if w.opt.SnapshotEvery <= 0 || !s.up || int(s.sm.index-s.snapIndex) < w.opt.SnapshotEvery {
+	if w.opt.SnapshotEvery <= 0 || w.opt.ExternalState || !s.up || int(s.sm.index-s.snapIndex) < w.opt.SnapshotEvery {
 		return
 	}
 	w.log("compact %d through %d", id, s.sm.index)

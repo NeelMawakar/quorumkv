@@ -33,10 +33,14 @@ const (
 	// NoSync: servers acknowledge log entries before they are on disk (the
 	// simulator's own planted bug).
 	NoSync
+	// SnapshotNoSessions: a server's snapshot leaves out the session table,
+	// so after it is restored (a restart, or a snapshot sent by the leader)
+	// the server runs retried commands a second time.
+	SnapshotNoSessions
 )
 
 func (b Bug) String() string {
-	return [...]string{"none", "no-sessions", "local-reads", "early-ack", "no-sync"}[b]
+	return [...]string{"none", "no-sessions", "local-reads", "early-ack", "no-sync", "snapshot-no-sessions"}[b]
 }
 
 // Config describes one run. Zero fields take the default shown.
@@ -50,7 +54,10 @@ type Config struct {
 	ChaosTicks   int  // 600
 	Intensity    int  // 1: multiplies how often faults strike
 	RetryAfter   int  // 10: ticks a client waits before resending
-	Bug          Bug
+	// SnapshotEvery: each server snapshots its state machine and compacts its
+	// log after this many applied entries (0: never).
+	SnapshotEvery int
+	Bug           Bug
 }
 
 // Outcome is everything a run produced.
@@ -62,6 +69,8 @@ type Outcome struct {
 	StateErr    error // servers did not converge to the same state
 	Unfinished  int   // clients that did not complete all their operations
 	Duplicates  int   // log entries that repeated an already applied command
+	Snapshots   int   // snapshots servers saved
+	Installs    int   // snapshots a server loaded mid-run because a leader sent one
 	TraceDigest uint64
 }
 
@@ -77,7 +86,8 @@ type runner struct {
 	w        *sim.World
 	safety   *sim.Safety
 	machines map[raft.ID]*kv.Machine
-	fed      map[raft.ID]int
+	fed      map[raft.ID]int        // position in the world's delivery stream per server
+	snapAt   map[raft.ID]raft.Index // index of each server's latest snapshot, to pace new ones
 	replies  map[cmdKey]kv.Result
 	byIndex  map[raft.Index]kv.Applied
 	out      Outcome
@@ -140,18 +150,15 @@ func Run(cfg Config) Outcome {
 		drop = 0.1
 	}
 	w, err := sim.NewWorld(sim.Options{Seed: cfg.Seed, IDs: ids, New: factory, MinDelay: 1, MaxDelay: 3,
-		DropRate: drop, DupRate: 0.05, NoSync: cfg.Bug == NoSync})
+		DropRate: drop, DupRate: 0.05, NoSync: cfg.Bug == NoSync, ExternalState: true})
 	if err != nil {
 		panic(err)
 	}
-	r := &runner{cfg: cfg, w: w, safety: &sim.Safety{}, machines: map[raft.ID]*kv.Machine{}, fed: map[raft.ID]int{},
+	r := &runner{cfg: cfg, w: w, safety: &sim.Safety{}, machines: map[raft.ID]*kv.Machine{}, fed: map[raft.ID]int{}, snapAt: map[raft.ID]raft.Index{},
 		replies: map[cmdKey]kv.Result{}, byIndex: map[raft.Index]kv.Applied{}}
 	r.safety.Attach(w)
-	for _, id := range ids {
-		r.machines[id] = kv.New()
-		r.machines[id].NoSessions = cfg.Bug == NoSessions
-	}
 	rng := rand.New(rand.NewPCG(cfg.Seed, 0x5eed))
+	r.pump() // every server's first Start delivery creates its machine
 	var clients []*client
 	for i := 1; i <= cfg.Clients; i++ {
 		clients = append(clients, &client{id: uint64(i), known: map[string][]byte{}})
@@ -320,34 +327,67 @@ func (r *runner) newCommand(c *client, rng *rand.Rand) kv.Command {
 	return cmd
 }
 
-// pump hands newly committed entries to every server's machine and records
-// the first reply to each command. A restarted server re-learns the same
-// committed prefix, so carrying on from the old count is right.
+// pump feeds every server's state machine from the world's delivery stream
+// and records the first reply to each command. A (re)started server gets a
+// fresh machine, restored from the snapshot on its disk if it has one, and
+// then replays what follows; entries it replays were applied before by some
+// server and must produce the same reply. A leader's snapshot arriving mid-run
+// replaces the machine's state. Finally, servers that have applied enough
+// since their last snapshot compact their logs.
 func (r *runner) pump() {
 	for _, id := range r.w.IDs() {
-		ap := r.w.Applied(id)
-		if len(ap) <= r.fed[id] {
-			continue
-		}
-		for _, a := range r.machines[id].Apply(ap[r.fed[id]:]) {
-			if prev, ok := r.byIndex[a.Index]; ok {
-				if prev.Duplicate != a.Duplicate || !sameResult(prev.Result, a.Result) {
-					r.replyErr("servers disagree at log index %d", a.Index)
-				}
-			} else {
-				r.byIndex[a.Index] = a
-				if a.Duplicate {
-					r.out.Duplicates++
+		st := r.w.Stream(id)
+		for _, d := range st[r.fed[id]:] {
+			if d.Start {
+				m := kv.New()
+				m.NoSessions = r.cfg.Bug == NoSessions
+				m.SnapshotWithoutSessions = r.cfg.Bug == SnapshotNoSessions
+				r.machines[id] = m
+			}
+			m := r.machines[id]
+			if d.Start {
+				r.snapAt[id] = 0
+			}
+			if d.Snapshot.Index > 0 {
+				r.snapAt[id] = d.Snapshot.Index
+				if err := m.Restore(d.Snapshot.Data); err != nil || m.AppliedIndex() != d.Snapshot.Index {
+					r.replyErr("server %d cannot load the snapshot at %d: %v (state at %d)", id, d.Snapshot.Index, err, m.AppliedIndex())
+				} else if !d.Start {
+					r.out.Installs++
 				}
 			}
-			k := cmdKey{a.Command.Client, a.Command.Seq}
-			if first, ok := r.replies[k]; !ok {
-				r.replies[k] = a.Result
-			} else if !sameResult(first, a.Result) {
-				r.replyErr("command %v got two different replies", k)
+			r.record(m.Apply(d.Entries))
+		}
+		r.fed[id] = len(st)
+		if r.cfg.SnapshotEvery > 0 && r.w.Process(id) != nil {
+			m := r.machines[id]
+			if int(m.AppliedIndex()-r.snapAt[id]) >= r.cfg.SnapshotEvery && m.AppliedIndex() <= r.w.Process(id).(*raft.Node).CommitIndex() {
+				r.snapAt[id] = m.AppliedIndex()
+				r.out.Snapshots++
+				r.w.Do(id, raft.Compact{Index: m.AppliedIndex(), Data: m.Snapshot()})
 			}
 		}
-		r.fed[id] = len(ap)
+	}
+}
+
+func (r *runner) record(applied []kv.Applied) {
+	for _, a := range applied {
+		if prev, ok := r.byIndex[a.Index]; ok {
+			if prev.Duplicate != a.Duplicate || !sameResult(prev.Result, a.Result) {
+				r.replyErr("servers disagree at log index %d", a.Index)
+			}
+		} else {
+			r.byIndex[a.Index] = a
+			if a.Duplicate {
+				r.out.Duplicates++
+			}
+		}
+		k := cmdKey{a.Command.Client, a.Command.Seq}
+		if first, ok := r.replies[k]; !ok {
+			r.replies[k] = a.Result
+		} else if !sameResult(first, a.Result) {
+			r.replyErr("command %v got two different replies", k)
+		}
 	}
 }
 
