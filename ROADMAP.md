@@ -10,7 +10,7 @@ Work goes in order. Each item ships with tests and documentation. The project is
 - [x] **Replication.** Log replication and commitment, with Raft's safety properties checked after every simulated step.
 - [x] **Durability.** Checksummed write-ahead log that recovers from torn writes and crashes at any point.
 - [x] **Key-value store.** Get, put, delete and compare-and-swap, with client sessions so that retries apply once.
-- [ ] **Linearizability checker.** Check client histories from thousands of random simulations, and prove that planted bugs are caught.
+- [x] **Linearizability checker.** Check client histories from thousands of random simulations, and prove that planted bugs are caught.
 - [ ] **Snapshots and membership.** Log compaction, and adding or removing servers safely.
 - [ ] **Real cluster.** Network transport, a command-line client, and a local cluster whose servers can be killed while it runs.
 - [ ] **Replay viewer.** A browser timeline of any simulated run.
