@@ -66,12 +66,12 @@ func converge(w *World) error {
 	for _, id := range w.IDs() {
 		n := w.Process(id).(*raft.Node)
 		if n.Log().LastIndex() != ref.Log().LastIndex() || n.CommitIndex() != ref.CommitIndex() ||
-			len(w.Applied(id)) != int(n.CommitIndex()) {
-			return fmt.Errorf("server %d last=%d commit=%d applied=%d; server 1 last=%d commit=%d",
-				id, n.Log().LastIndex(), n.CommitIndex(), len(w.Applied(id)), ref.Log().LastIndex(), ref.CommitIndex())
+			w.AppliedBase(id)+raft.Index(len(w.Applied(id))) != n.CommitIndex() {
+			return fmt.Errorf("server %d last=%d commit=%d applied=%d+%d; server 1 last=%d commit=%d",
+				id, n.Log().LastIndex(), n.CommitIndex(), w.AppliedBase(id), len(w.Applied(id)), ref.Log().LastIndex(), ref.CommitIndex())
 		}
 	}
-	return nil
+	return w.SMErr
 }
 
 // Servers crash in the middle of a step at random, with torn and garbled

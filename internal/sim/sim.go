@@ -8,6 +8,7 @@ package sim
 
 import (
 	"container/heap"
+	"encoding/binary"
 	"fmt"
 	"hash/fnv"
 	"math/rand/v2"
@@ -44,6 +45,13 @@ type Options struct {
 	// that server's running count of actions (from 1); true crashes it there.
 	// It lets a test try every crash point of a scripted run.
 	CrashAt func(id raft.ID, action int) bool
+	// SnapshotEvery, if positive, makes each server compact its log whenever
+	// that many entries have been applied since its last snapshot. The
+	// simulator brings its own tiny state machine for this: a hash chain over
+	// every applied entry. Its snapshot is (index, hash), and every server's
+	// hash at an index must equal every other's, so a snapshot that does not
+	// stand for exactly the committed prefix is caught (World.SMErr).
+	SnapshotEvery int
 	// NoSync is a planted bug for testing the checkers: servers acknowledge
 	// without syncing their log. It must make the safety checks fail.
 	NoSync bool
@@ -82,13 +90,30 @@ func (q *queue) Pop() any {
 	return it
 }
 
+// Delivery is one thing handed to a server's state machine, in order.
+type Delivery struct {
+	Start    bool          // the server (re)started: its state machine begins again
+	Snapshot raft.Snapshot // Index > 0: load this state (at start, or mid-run when a leader sent one)
+	Entries  []raft.Entry  // apply these on top
+}
+
+// smState is the simulator's built-in state machine: how far it got and a hash chain over what it applied.
+type smState struct {
+	index raft.Index
+	hash  uint64
+}
+
 type server struct {
-	proc    Process
-	synced  []byte       // bytes of the simulated WAL file that survive any crash
-	pending []byte       // written but not yet synced: a crash keeps only part of it
-	applied []raft.Entry // entries this incarnation's state machine has received
-	up      bool
-	gen     int
+	proc        Process
+	synced      []byte       // bytes of the simulated WAL file that survive any crash
+	pending     []byte       // written but not yet synced: a crash keeps only part of it
+	stream      []Delivery   // everything the state machine was given, across restarts
+	applied     []raft.Entry // entries given since the last start or snapshot load
+	appliedBase raft.Index   // the index the state was at before applied[0]
+	sm          smState
+	snapIndex   raft.Index // index of the newest snapshot this server saved
+	up          bool
+	gen         int
 }
 
 // World is a simulated cluster plus its network.
@@ -102,7 +127,11 @@ type World struct {
 	ids     []raft.ID
 	group   map[raft.ID]int // partition group per server; same group = connected
 	trace   []Record
-	actions map[raft.ID]int // actions performed per server, for CrashAt
+	actions map[raft.ID]int       // actions performed per server, for CrashAt
+	chain   map[raft.Index]uint64 // the state hash at each index, as first computed by any server
+	// SMErr is the first disagreement between servers' state hashes, or a
+	// state machine fed entries out of order.
+	SMErr error
 	// Observe, if set, is called after every processed event (used for safety checks).
 	Observe func(w *World)
 }
@@ -125,10 +154,12 @@ func NewWorld(o Options) (*World, error) {
 		group:   map[raft.ID]int{},
 		actions: map[raft.ID]int{},
 		ids:     append([]raft.ID(nil), o.IDs...),
+		chain:   map[raft.Index]uint64{0: 0},
 	}
 	sort.Slice(w.ids, func(i, j int) bool { return w.ids[i] < w.ids[j] })
 	for _, id := range w.ids {
 		w.servers[id] = &server{proc: o.New(id, raft.Durable{}), up: true, synced: append([]byte(nil), wal.Header...)}
+		w.begin(w.servers[id], raft.Snapshot{})
 		w.schedule(item{at: 1, to: id, tick: true})
 	}
 	return w, nil
@@ -154,8 +185,85 @@ func (w *World) Durable(id raft.ID) raft.Durable {
 	return d
 }
 
-// Applied returns the committed entries the server's state machine has received since it last started.
+// Applied returns the committed entries the server's state machine has
+// received since it last started or loaded a snapshot; the first one has index
+// AppliedBase+1.
 func (w *World) Applied(id raft.ID) []raft.Entry { return w.servers[id].applied }
+
+// AppliedBase is the index of the snapshot the entries in Applied follow, or 0.
+func (w *World) AppliedBase(id raft.ID) raft.Index { return w.servers[id].appliedBase }
+
+// Stream returns everything the server's state machine was given, in order,
+// across restarts: a Start (with the snapshot found on disk, if any), then
+// entries and mid-run snapshot loads. Callers keep a position into it.
+func (w *World) Stream(id raft.ID) []Delivery { return w.servers[id].stream }
+
+// begin starts a state machine from snap (zero for an empty one).
+func (w *World) begin(s *server, snap raft.Snapshot) {
+	s.applied, s.appliedBase, s.snapIndex = nil, snap.Index, snap.Index
+	s.sm = smState{}
+	w.load(s, snap)
+	s.stream = append(s.stream, Delivery{Start: true, Snapshot: snap.Clone()})
+}
+
+// load sets the built-in state machine from a snapshot, checking that it
+// describes the state every server computed at that index.
+func (w *World) load(s *server, snap raft.Snapshot) {
+	if snap.Index == 0 {
+		return
+	}
+	idx, h, ok := decodeSM(snap.Data)
+	if !ok || idx != snap.Index {
+		w.smErr("snapshot at %d carries state for %d (valid=%v)", snap.Index, idx, ok)
+		return
+	}
+	w.checkHash(idx, h)
+	s.sm = smState{idx, h}
+}
+
+func (w *World) checkHash(i raft.Index, h uint64) {
+	if want, ok := w.chain[i]; ok && want != h {
+		w.smErr("state hash at index %d is %x on one server and %x on another", i, want, h)
+	}
+	w.chain[i] = h
+}
+
+func (w *World) smErr(format string, a ...any) {
+	if w.SMErr == nil {
+		w.SMErr = fmt.Errorf("t=%d: state machine: "+format, append([]any{w.now}, a...)...)
+	}
+}
+
+func encodeSM(i raft.Index, h uint64) []byte {
+	return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, uint64(i)), h)
+}
+
+func decodeSM(b []byte) (raft.Index, uint64, bool) {
+	if len(b) != 16 {
+		return 0, 0, false
+	}
+	return raft.Index(binary.BigEndian.Uint64(b)), binary.BigEndian.Uint64(b[8:]), true
+}
+
+func chainHash(prev uint64, e raft.Entry) uint64 {
+	h := fnv.New64a()
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], prev)
+	h.Write(b[:])
+	fmt.Fprintf(h, "%d/%d/%v/%x", e.Index, e.Term, e.Data == nil, e.Data)
+	return h.Sum64()
+}
+
+// maybeCompact makes the server snapshot its built-in state machine once
+// enough entries have been applied since the last snapshot.
+func (w *World) maybeCompact(id raft.ID) {
+	s := w.servers[id]
+	if w.opt.SnapshotEvery <= 0 || !s.up || int(s.sm.index-s.snapIndex) < w.opt.SnapshotEvery {
+		return
+	}
+	w.log("compact %d through %d", id, s.sm.index)
+	w.apply(id, s, s.proc.Step(raft.Compact{Index: s.sm.index, Data: encodeSM(s.sm.index, s.sm.hash)}))
+}
 
 // IDs lists the servers in ascending order.
 func (w *World) IDs() []raft.ID { return append([]raft.ID(nil), w.ids...) }
@@ -233,8 +341,9 @@ func (w *World) Restart(id raft.ID) {
 		valid, s.synced = len(wal.Header), append([]byte(nil), wal.Header...)
 	}
 	s.synced = s.synced[:valid] // drop the torn tail, as a real server does on open
-	s.up, s.proc, s.applied = true, w.opt.New(id, d), nil
-	w.log("restart %d term=%d vote=%d log=%d", id, d.Term, d.VotedFor, len(d.Log))
+	s.up, s.proc = true, w.opt.New(id, d)
+	w.begin(s, d.Snapshot)
+	w.log("restart %d term=%d vote=%d snapshot=%d log=%d", id, d.Term, d.VotedFor, d.Snapshot.Index, len(d.Log))
 	w.schedule(item{at: w.now + 1, to: id, tick: true})
 }
 
@@ -263,6 +372,7 @@ func (w *World) step(limit int64) bool {
 			w.log("deliver %s %d->%d t=%d", it.msg.Kind, it.msg.From, it.to, it.msg.Term)
 		}
 		w.apply(it.to, s, s.proc.Step(ev))
+		w.maybeCompact(it.to)
 		if w.Observe != nil {
 			w.Observe(w)
 		}
@@ -272,6 +382,7 @@ func (w *World) step(limit int64) bool {
 }
 
 func (w *World) apply(id raft.ID, s *server, acts []raft.Action) {
+	compacted := false
 	for _, a := range acts {
 		w.actions[id]++
 		if (w.opt.CrashAt != nil && w.opt.CrashAt(id, w.actions[id])) ||
@@ -281,14 +392,31 @@ func (w *World) apply(id raft.ID, s *server, acts []raft.Action) {
 			return
 		}
 		switch a := a.(type) {
-		case raft.PersistState, raft.AppendLog:
+		case raft.PersistState, raft.AppendLog, raft.SaveSnapshot:
 			b, err := wal.Encode(a)
 			if err != nil {
 				panic(err)
 			}
 			s.pending = append(s.pending, b...)
+			if ss, ok := a.(raft.SaveSnapshot); ok {
+				s.snapIndex, compacted = ss.Snapshot.Index, true
+			}
+		case raft.RestoreSnapshot:
+			w.load(s, a.Snapshot)
+			s.applied, s.appliedBase = nil, a.Snapshot.Index
+			s.stream = append(s.stream, Delivery{Snapshot: a.Snapshot.Clone()})
 		case raft.Committed:
-			s.applied = append(s.applied, raft.CloneEntries(a.Entries)...)
+			es := raft.CloneEntries(a.Entries)
+			for _, e := range es {
+				if e.Index != s.sm.index+1 {
+					w.smErr("server %d was given index %d after %d", id, e.Index, s.sm.index)
+					continue
+				}
+				s.sm = smState{e.Index, chainHash(s.sm.hash, e)}
+				w.checkHash(e.Index, s.sm.hash)
+			}
+			s.applied = append(s.applied, es...)
+			s.stream = append(s.stream, Delivery{Entries: raft.CloneEntries(es)})
 		case raft.Send:
 			// The contract of the core: durable writes come before the sends
 			// that depend on them, so make them stable before anything leaves.
@@ -297,6 +425,16 @@ func (w *World) apply(id raft.ID, s *server, acts []raft.Action) {
 		}
 	}
 	w.sync(s)
+	if compacted && !w.opt.NoSync {
+		// Replace the file by its minimal image in one atomic step, as a real
+		// server does with a temporary file and a rename. A crash anywhere
+		// before this leaves the old file, which holds the same state.
+		d, _, err := wal.Recover(s.synced)
+		if err != nil {
+			panic(fmt.Sprintf("sim: server %d cannot recover before compaction: %v", id, err))
+		}
+		s.synced = wal.Image(d)
+	}
 }
 
 func (w *World) sync(s *server) {
@@ -334,6 +472,7 @@ func (w *World) Do(id raft.ID, ev raft.Event) bool {
 		return false
 	}
 	w.apply(id, s, s.proc.Step(ev))
+	w.maybeCompact(id)
 	if w.Observe != nil {
 		w.Observe(w)
 	}

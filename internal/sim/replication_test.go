@@ -203,7 +203,8 @@ func freshSafety() *Safety {
 	s := &Safety{}
 	s.leaders = map[raft.Term]raft.ID{}
 	s.committed = map[raft.Index]raft.Entry{}
-	s.ledLogs = map[raft.Term][]raft.Entry{}
+	s.ledLogs = map[raft.Term]ledLog{}
+	s.lastCommit = map[raft.ID]raft.Index{}
 	return s
 }
 
@@ -214,26 +215,26 @@ func TestCheckerCatchesViolations(t *testing.T) {
 		steps [][]view
 		want  string
 	}{
-		{"two leaders", [][]view{{{1, true, 3, 0, nil}, {2, true, 3, 0, nil}}}, "election safety"},
+		{"two leaders", [][]view{{{1, true, 3, 0, nil, 0}, {2, true, 3, 0, nil, 0}}}, "election safety"},
 		{"different commits", [][]view{
-			{{1, false, 1, 1, []raft.Entry{e(1, 1, "a")}}},
-			{{2, false, 1, 1, []raft.Entry{e(1, 1, "z")}}}}, "state machine safety"},
-		{"commit beyond log", [][]view{{{1, false, 1, 3, l1}}}, "beyond its log"},
+			{{1, false, 1, 1, []raft.Entry{e(1, 1, "a")}, 0}},
+			{{2, false, 1, 1, []raft.Entry{e(1, 1, "z")}, 0}}}, "state machine safety"},
+		{"commit beyond log", [][]view{{{1, false, 1, 3, l1, 0}}}, "beyond its log"},
 		{"log matching", [][]view{{
-			{1, false, 2, 0, []raft.Entry{e(1, 1, "a"), e(2, 2, "x")}},
-			{2, false, 2, 0, []raft.Entry{e(1, 1, "a"), e(2, 2, "y")}}}}, "log matching"},
+			{1, false, 2, 0, []raft.Entry{e(1, 1, "a"), e(2, 2, "x")}, 0},
+			{2, false, 2, 0, []raft.Entry{e(1, 1, "a"), e(2, 2, "y")}, 0}}}, "log matching"},
 		{"log matching, differing prefix", [][]view{{
-			{1, false, 2, 0, []raft.Entry{e(1, 1, "a"), e(2, 2, "x")}},
-			{2, false, 2, 0, []raft.Entry{e(2, 1, "a"), e(2, 2, "x")}}}}, "log matching"},
+			{1, false, 2, 0, []raft.Entry{e(1, 1, "a"), e(2, 2, "x")}, 0},
+			{2, false, 2, 0, []raft.Entry{e(2, 1, "a"), e(2, 2, "x")}, 0}}}, "log matching"},
 		{"leader lacks committed entry", [][]view{
-			{{1, false, 1, 2, l1}},
-			{{2, true, 2, 0, []raft.Entry{e(1, 1, "a")}}}}, "leader completeness"},
+			{{1, false, 1, 2, l1, 0}},
+			{{2, true, 2, 0, []raft.Entry{e(1, 1, "a")}, 0}}}, "leader completeness"},
 		{"leader rewrites log", [][]view{
-			{{1, true, 2, 0, []raft.Entry{e(1, 1, "a"), e(2, 2, "b")}}},
-			{{1, true, 2, 0, []raft.Entry{e(1, 1, "a"), e(2, 2, "c")}}}}, "append-only"},
+			{{1, true, 2, 0, []raft.Entry{e(1, 1, "a"), e(2, 2, "b")}, 0}},
+			{{1, true, 2, 0, []raft.Entry{e(1, 1, "a"), e(2, 2, "c")}, 0}}}, "append-only"},
 		{"leader shrinks log", [][]view{
-			{{1, true, 2, 0, l1}},
-			{{1, true, 2, 0, l1[:1]}}}, "append-only"},
+			{{1, true, 2, 0, l1, 0}},
+			{{1, true, 2, 0, l1[:1], 0}}}, "append-only"},
 	}
 	for _, c := range cases {
 		s := freshSafety()
@@ -251,15 +252,15 @@ func TestCheckerCatchesViolations(t *testing.T) {
 	srv := freshSafety()
 	srv.lastCommit = map[raft.ID]raft.Index{}
 	srv.committed[1], srv.committed[2] = l1[0], l1[1]
-	if err := srv.CheckServer(1, 2, l1); err != nil {
+	if err := srv.CheckServer(1, 2, 0, l1); err != nil {
 		t.Fatalf("healthy server flagged: %v", err)
 	}
 	for name, f := range map[string]func() error{
-		"commit regresses":    func() error { return srv.CheckServer(1, 1, l1[:1]) },
-		"applied past commit": func() error { return srv.CheckServer(2, 1, l1) },
-		"gap in applied":      func() error { return srv.CheckServer(3, 2, l1[1:]) },
-		"repeat in applied":   func() error { return srv.CheckServer(4, 2, []raft.Entry{l1[0], l1[0]}) },
-		"applied differs":     func() error { return srv.CheckServer(5, 2, []raft.Entry{l1[0], e(1, 2, "other")}) },
+		"commit regresses":    func() error { return srv.CheckServer(1, 1, 0, l1[:1]) },
+		"applied past commit": func() error { return srv.CheckServer(2, 1, 0, l1) },
+		"gap in applied":      func() error { return srv.CheckServer(3, 2, 0, l1[1:]) },
+		"repeat in applied":   func() error { return srv.CheckServer(4, 2, 0, []raft.Entry{l1[0], l1[0]}) },
+		"applied differs":     func() error { return srv.CheckServer(5, 2, 0, []raft.Entry{l1[0], e(1, 2, "other")}) },
 	} {
 		if f() == nil {
 			t.Errorf("%s went unnoticed", name)
@@ -267,7 +268,7 @@ func TestCheckerCatchesViolations(t *testing.T) {
 	}
 	// And a healthy snapshot passes.
 	s := freshSafety()
-	if err := s.Check([]view{{1, true, 1, 2, l1}, {2, false, 1, 1, l1[:1]}, {3, false, 1, 0, nil}}); err != nil {
+	if err := s.Check([]view{{1, true, 1, 2, l1, 0}, {2, false, 1, 1, l1[:1], 0}, {3, false, 1, 0, nil, 0}}); err != nil {
 		t.Fatalf("healthy cluster flagged: %v", err)
 	}
 }
