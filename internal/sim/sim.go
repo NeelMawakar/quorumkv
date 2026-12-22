@@ -14,6 +14,7 @@ import (
 	"sort"
 
 	"github.com/neelmawakar/quorumkv/internal/raft"
+	"github.com/neelmawakar/quorumkv/internal/wal"
 )
 
 // Process is what the simulator drives. *raft.Node satisfies it.
@@ -34,6 +35,18 @@ type Options struct {
 	MaxDelay int     // must be >= MinDelay
 	DropRate float64 // probability a message is lost
 	DupRate  float64 // probability a message is delivered twice
+
+	// CrashRate is the probability, before each action a server performs, that
+	// the server crashes right there: the rest of that step's actions are
+	// lost, and writes not yet synced are torn (see Crash).
+	CrashRate float64
+	// CrashAt, if set, is asked before each action a server performs, with
+	// that server's running count of actions (from 1); true crashes it there.
+	// It lets a test try every crash point of a scripted run.
+	CrashAt func(id raft.ID, action int) bool
+	// NoSync is a planted bug for testing the checkers: servers acknowledge
+	// without syncing their log. It must make the safety checks fail.
+	NoSync bool
 }
 
 // Record is one line of the trace.
@@ -71,7 +84,8 @@ func (q *queue) Pop() any {
 
 type server struct {
 	proc    Process
-	durable raft.Durable // the simulated disk
+	synced  []byte       // bytes of the simulated WAL file that survive any crash
+	pending []byte       // written but not yet synced: a crash keeps only part of it
 	applied []raft.Entry // entries this incarnation's state machine has received
 	up      bool
 	gen     int
@@ -88,6 +102,7 @@ type World struct {
 	ids     []raft.ID
 	group   map[raft.ID]int // partition group per server; same group = connected
 	trace   []Record
+	actions map[raft.ID]int // actions performed per server, for CrashAt
 	// Observe, if set, is called after every processed event (used for safety checks).
 	Observe func(w *World)
 }
@@ -108,11 +123,12 @@ func NewWorld(o Options) (*World, error) {
 		rng:     rand.New(rand.NewPCG(o.Seed, o.Seed^0x9e3779b97f4a7c15)),
 		servers: map[raft.ID]*server{},
 		group:   map[raft.ID]int{},
+		actions: map[raft.ID]int{},
 		ids:     append([]raft.ID(nil), o.IDs...),
 	}
 	sort.Slice(w.ids, func(i, j int) bool { return w.ids[i] < w.ids[j] })
 	for _, id := range w.ids {
-		w.servers[id] = &server{proc: o.New(id, raft.Durable{}), up: true}
+		w.servers[id] = &server{proc: o.New(id, raft.Durable{}), up: true, synced: append([]byte(nil), wal.Header...)}
 		w.schedule(item{at: 1, to: id, tick: true})
 	}
 	return w, nil
@@ -130,7 +146,13 @@ func (w *World) Process(id raft.ID) Process {
 }
 
 // Durable returns what a server's disk holds.
-func (w *World) Durable(id raft.ID) raft.Durable { return w.servers[id].durable }
+func (w *World) Durable(id raft.ID) raft.Durable {
+	d, _, err := wal.Recover(w.servers[id].synced)
+	if err != nil {
+		panic(fmt.Sprintf("sim: server %d disk is corrupt: %v", id, err))
+	}
+	return d
+}
 
 // Applied returns the committed entries the server's state machine has received since it last started.
 func (w *World) Applied(id raft.ID) []raft.Entry { return w.servers[id].applied }
@@ -182,6 +204,18 @@ func (w *World) Crash(id raft.ID) {
 	}
 	s.up, s.proc = false, nil
 	s.gen++
+	// A crash keeps some prefix of what was written but not synced, and the
+	// last bytes kept may be garbage, like a partly written sector.
+	if k := w.rng.IntN(len(s.pending) + 1); k > 0 {
+		kept := append([]byte(nil), s.pending[:k]...)
+		if w.rng.IntN(3) == 0 {
+			for i := max(0, k-1-w.rng.IntN(8)); i < k; i++ {
+				kept[i] = byte(w.rng.IntN(256))
+			}
+		}
+		s.synced = append(s.synced, kept...)
+	}
+	s.pending = nil
 	w.log("crash %d", id)
 }
 
@@ -191,8 +225,16 @@ func (w *World) Restart(id raft.ID) {
 	if s.up {
 		return
 	}
-	s.up, s.proc, s.applied = true, w.opt.New(id, s.durable.Clone()), nil
-	w.log("restart %d term=%d vote=%d", id, s.durable.Term, s.durable.VotedFor)
+	d, valid, err := wal.Recover(s.synced)
+	if err != nil {
+		panic(fmt.Sprintf("sim: server %d cannot recover its log after a crash: %v", id, err))
+	}
+	if valid < len(wal.Header) {
+		valid, s.synced = len(wal.Header), append([]byte(nil), wal.Header...)
+	}
+	s.synced = s.synced[:valid] // drop the torn tail, as a real server does on open
+	s.up, s.proc, s.applied = true, w.opt.New(id, d), nil
+	w.log("restart %d term=%d vote=%d log=%d", id, d.Term, d.VotedFor, len(d.Log))
 	w.schedule(item{at: w.now + 1, to: id, tick: true})
 }
 
@@ -231,22 +273,38 @@ func (w *World) step(limit int64) bool {
 
 func (w *World) apply(id raft.ID, s *server, acts []raft.Action) {
 	for _, a := range acts {
+		w.actions[id]++
+		if (w.opt.CrashAt != nil && w.opt.CrashAt(id, w.actions[id])) ||
+			(w.opt.CrashRate > 0 && w.rng.Float64() < w.opt.CrashRate) {
+			w.log("crash(mid-step) %d", id)
+			w.Crash(id)
+			return
+		}
 		switch a := a.(type) {
-		case raft.PersistState:
-			s.durable.PersistState = a
-		case raft.AppendLog:
-			// The simulated disk keeps its own copy: later mutation of the
-			// node's memory must not change what is "on disk".
-			if int(a.After) > len(s.durable.Log) {
-				panic(fmt.Sprintf("sim: server %d wrote log after %d but disk ends at %d", id, a.After, len(s.durable.Log)))
+		case raft.PersistState, raft.AppendLog:
+			b, err := wal.Encode(a)
+			if err != nil {
+				panic(err)
 			}
-			s.durable.Log = append(s.durable.Log[:a.After], raft.CloneEntries(a.Entries)...)
+			s.pending = append(s.pending, b...)
 		case raft.Committed:
 			s.applied = append(s.applied, raft.CloneEntries(a.Entries)...)
 		case raft.Send:
+			// The contract of the core: durable writes come before the sends
+			// that depend on them, so make them stable before anything leaves.
+			w.sync(s)
 			w.send(a.Msg)
 		}
 	}
+	w.sync(s)
+}
+
+func (w *World) sync(s *server) {
+	if w.opt.NoSync {
+		return
+	}
+	s.synced = append(s.synced, s.pending...)
+	s.pending = nil
 }
 
 func (w *World) send(m raft.Message) {
