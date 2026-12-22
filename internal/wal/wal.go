@@ -6,8 +6,15 @@
 //	length  uint32  bytes in kind+payload
 //	lencrc  uint32  CRC-32C of the length field alone
 //	crc     uint32  CRC-32C of kind+payload
-//	kind    byte    1 = state, 2 = log append
+//	kind    byte    1 = state, 2 = log append, 3 = snapshot
 //	payload
+//
+// A snapshot record (index, term, data) replaces everything the snapshot
+// covers: recovery drops log entries through its index, keeping later ones
+// only if the log held that index with the snapshot's term. Appending the
+// record is what makes a snapshot durable; Compact later rewrites the whole
+// file without the dropped entries, by writing a new file and renaming it over
+// the old one, so a crash leaves either the old file or the new one.
 //
 // Recovery replays records in order. A record that is cut short, or whose
 // checksum fails with nothing valid after it, is a torn write from a crash:
@@ -36,6 +43,7 @@ var Header = []byte{'Q', 'K', 'V', 'W', 1}
 const (
 	kindState  = 1
 	kindAppend = 2
+	kindSnap   = 3
 	maxRecord  = 64 << 20
 )
 
@@ -69,6 +77,12 @@ func Encode(a raft.Action) ([]byte, error) {
 			p = binary.BigEndian.AppendUint32(p, uint32(len(e.Data)))
 			p = append(p, e.Data...)
 		}
+	case raft.SaveSnapshot:
+		kind = kindSnap
+		p = binary.BigEndian.AppendUint64(p, uint64(a.Snapshot.Index))
+		p = binary.BigEndian.AppendUint64(p, uint64(a.Snapshot.Term))
+		p = binary.BigEndian.AppendUint32(p, uint32(len(a.Snapshot.Data)))
+		p = append(p, a.Snapshot.Data...)
 	default:
 		return nil, fmt.Errorf("wal: cannot store %T", a)
 	}
@@ -158,10 +172,25 @@ func apply(d *raft.Durable, body []byte) error {
 	switch body[0] {
 	case kindState:
 		d.Term, d.VotedFor = raft.Term(r.u64()), raft.ID(r.u64())
+	case kindSnap:
+		s := raft.Snapshot{Index: raft.Index(r.u64()), Term: raft.Term(r.u64())}
+		s.Data = append([]byte{}, r.bytes(int(r.u32()))...)
+		if r.err != nil {
+			break
+		}
+		if s.Index <= d.Snapshot.Index {
+			return fmt.Errorf("snapshot at %d does not advance past %d", s.Index, d.Snapshot.Index)
+		}
+		var keep []raft.Entry
+		if k := int(s.Index - d.Snapshot.Index); k <= len(d.Log) && d.Log[k-1].Term == s.Term {
+			keep = append(keep, d.Log[k:]...)
+		}
+		d.Snapshot, d.Log = s, keep
 	case kindAppend:
+		base := d.Snapshot.Index
 		after, count := raft.Index(r.u64()), int(r.u32())
-		if uint64(after) > uint64(len(d.Log)) || count > len(r.b) {
-			return fmt.Errorf("append after %d but log has %d entries", after, len(d.Log))
+		if after < base || uint64(after-base) > uint64(len(d.Log)) || count > len(r.b) {
+			return fmt.Errorf("append after %d but log holds %d..%d", after, base+1, base+raft.Index(len(d.Log)))
 		}
 		var es []raft.Entry
 		for i := 0; i < count && r.err == nil; i++ {
@@ -175,7 +204,7 @@ func apply(d *raft.Durable, body []byte) error {
 			es = append(es, e)
 		}
 		if r.err == nil {
-			d.Log = append(d.Log[:after], es...)
+			d.Log = append(d.Log[:after-base], es...)
 		}
 	default:
 		return fmt.Errorf("unknown record kind %d", body[0])
@@ -219,3 +248,26 @@ func (r *reader) u64() uint64 {
 	return 0
 }
 func (r *reader) bytes(n int) []byte { return r.take(n) }
+
+// Image returns the bytes of a fresh log file holding exactly d: the header,
+// the state, the snapshot if any, and the entries in batches. Recover(Image(d))
+// gives back d. It is what Compact writes.
+func Image(d raft.Durable) []byte {
+	out := append([]byte{}, Header...)
+	add := func(a raft.Action) {
+		b, err := Encode(a)
+		if err != nil {
+			panic(err) // only sizes can fail; see the batching below
+		}
+		out = append(out, b...)
+	}
+	add(d.PersistState)
+	if d.Snapshot.Index > 0 {
+		add(raft.SaveSnapshot{Snapshot: d.Snapshot})
+	}
+	const batch = 256
+	for i := 0; i < len(d.Log); i += batch {
+		add(raft.AppendLog{After: d.Log[i].Index - 1, Entries: d.Log[i:min(i+batch, len(d.Log))]})
+	}
+	return out
+}
