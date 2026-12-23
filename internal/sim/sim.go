@@ -262,7 +262,7 @@ func chainHash(prev uint64, e raft.Entry) uint64 {
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], prev)
 	h.Write(b[:])
-	fmt.Fprintf(h, "%d/%d/%v/%x", e.Index, e.Term, e.Data == nil, e.Data)
+	fmt.Fprintf(h, "%d/%d/%v/%x/%v", e.Index, e.Term, e.Data == nil, e.Data, e.Conf)
 	return h.Sum64()
 }
 
