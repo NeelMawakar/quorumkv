@@ -7,8 +7,16 @@ import (
 
 // Config holds the settings of a node.
 type Config struct {
-	ID    ID
-	Peers []ID // every server in the cluster, including this one
+	ID ID
+	// Peers is the cluster's starting configuration: every server, including
+	// this one. Once the log or a snapshot holds a configuration entry, that
+	// replaces it (see ChangeConfig).
+	Peers []ID
+	// Join marks a server that is being added to a running cluster. Peers
+	// then lists the current members and does not include this server. It
+	// stays quiet, never starting an election, until the log tells it that
+	// it is a member.
+	Join bool
 
 	// Durable is the state read back from disk on restart (zero on first boot).
 	Durable Durable
@@ -53,6 +61,14 @@ type Node struct {
 	electionTimeout  int
 	heartbeatElapsed int
 	votes            map[ID]bool // grants received in the current (pre-)campaign
+
+	// members is the configuration in force: the latest configuration entry
+	// in the log (committed or not), else the snapshot's, else cfg.Peers.
+	// confIndex is the index of that entry, 0 if it did not come from the log.
+	// termStart is the index of this leader's first entry, its no-op.
+	members   []ID
+	confIndex Index
+	termStart Index
 }
 
 // New creates a follower with an empty log, resuming from cfg.Durable.
@@ -60,13 +76,16 @@ func New(cfg Config) (*Node, error) {
 	if cfg.ID == 0 {
 		return nil, fmt.Errorf("raft: node ID must be non-zero")
 	}
-	found := false
+	found := cfg.Join
 	seen := map[ID]bool{}
 	for _, p := range cfg.Peers {
 		if p == 0 || seen[p] {
 			return nil, fmt.Errorf("raft: invalid or duplicate peer %d", p)
 		}
 		seen[p] = true
+		if cfg.Join && p == cfg.ID {
+			return nil, fmt.Errorf("raft: a joining server must not list itself in Peers")
+		}
 		found = found || p == cfg.ID
 	}
 	if !found {
@@ -97,8 +116,109 @@ func New(cfg Config) (*Node, error) {
 		}
 		n.log.entries = append(n.log.entries, e)
 	}
+	n.refreshConfig()
 	n.resetElectionTimer()
 	return n, nil
+}
+
+// refreshConfig recomputes the configuration from the log, which is the only
+// place it lives. Call it whenever entries are appended or dropped or a
+// snapshot is loaded. A leader also starts tracking servers it just gained.
+func (n *Node) refreshConfig() {
+	n.members, n.confIndex = nil, 0
+	for i := len(n.log.entries) - 1; i >= 0; i-- {
+		if c := n.log.entries[i].Conf; len(c) > 0 {
+			n.members, n.confIndex = c, n.log.entries[i].Index
+			break
+		}
+	}
+	if n.members == nil {
+		n.members = n.snap.Conf
+	}
+	if len(n.members) == 0 {
+		n.members = n.cfg.Peers
+	}
+	if n.role == Leader {
+		for _, p := range n.members {
+			if _, ok := n.nextIndex[p]; !ok {
+				n.nextIndex[p] = n.log.LastIndex() + 1
+			}
+		}
+	}
+}
+
+func (n *Node) isMember(id ID) bool {
+	for _, p := range n.members {
+		if p == id {
+			return true
+		}
+	}
+	return false
+}
+
+// Members returns the configuration this server currently follows.
+func (n *Node) Members() []ID { return append([]ID(nil), n.members...) }
+
+// CheckChange says whether a leader would accept ChangeConfig{peers} now, and
+// if not, why. Changing one server at a time is what makes this safe: any
+// majority of the old configuration and any majority of the new one share a
+// server, so the two can never elect different leaders (thesis, section 4.1).
+// The other two conditions close known holes: only one change may be in
+// flight, and a new leader must first commit an entry of its own term, or it
+// could change the configuration while an older one is still being decided
+// (the bug reported on raft-dev in 2015, described in thesis section 4.1).
+func (n *Node) CheckChange(peers []ID) error {
+	if n.role != Leader {
+		return fmt.Errorf("raft: not the leader")
+	}
+	if n.confIndex > n.commitIndex {
+		return fmt.Errorf("raft: a configuration change is still being committed")
+	}
+	if n.commitIndex < n.termStart {
+		return fmt.Errorf("raft: this leader has not committed an entry of its own term yet")
+	}
+	want := map[ID]bool{}
+	for _, p := range peers {
+		if p == 0 || want[p] {
+			return fmt.Errorf("raft: invalid or duplicate server %d", p)
+		}
+		want[p] = true
+	}
+	if len(want) == 0 {
+		return fmt.Errorf("raft: a cluster needs at least one server")
+	}
+	diff := 0
+	for _, p := range n.members {
+		if !want[p] {
+			diff++
+		}
+	}
+	for p := range want {
+		if !n.isMember(p) {
+			diff++
+		}
+	}
+	if diff != 1 {
+		return fmt.Errorf("raft: a change must add or remove exactly one server, not %d", diff)
+	}
+	return nil
+}
+
+func (n *Node) changeConfig(peers []ID) []Action {
+	if n.CheckChange(peers) != nil {
+		return nil
+	}
+	conf := append([]ID(nil), peers...)
+	sort.Slice(conf, func(i, j int) bool { return conf[i] < conf[j] })
+	after := n.log.LastIndex()
+	e := n.log.Append(n.term, nil)
+	e.Conf = conf
+	n.log.entries[len(n.log.entries)-1] = e
+	n.matchIndex[n.cfg.ID] = e.Index
+	n.refreshConfig() // takes effect now, not when committed
+	out := []Action{AppendLog{After: after, Entries: CloneEntries([]Entry{e})}}
+	out = append(out, n.advanceCommit()...)
+	return append(out, n.replicateAll()...)
 }
 
 // Role, Term, VotedFor and Leader expose state for tests and the simulator's checks.
@@ -119,7 +239,7 @@ func (n *Node) resetElectionTimer() {
 	}
 }
 
-func (n *Node) quorum() int { return len(n.cfg.Peers)/2 + 1 }
+func (n *Node) quorum() int { return len(n.members)/2 + 1 }
 
 // Step applies one event and returns the actions to perform, in order.
 // It is deterministic: the same node state and event always give the same result.
@@ -133,6 +253,8 @@ func (n *Node) Step(ev Event) []Action {
 		return n.recv(e.Msg)
 	case Compact:
 		return n.compact(e)
+	case ChangeConfig:
+		return n.changeConfig(e.Peers)
 	}
 	panic(fmt.Sprintf("raft: unknown event %T", ev))
 }
@@ -147,14 +269,33 @@ func (n *Node) compact(c Compact) []Action {
 		return nil // already covered by a newer snapshot
 	}
 	t, _ := n.log.Term(c.Index)
-	n.snap = Snapshot{Index: c.Index, Term: t, Data: append([]byte{}, c.Data...)}
+	// The configuration at c.Index is the last configuration entry at or
+	// before it; the snapshot must carry it, since those entries are going.
+	conf := n.snap.Conf
+	if len(conf) == 0 {
+		conf = n.cfg.Peers
+	}
+	for i := c.Index; i > n.log.Offset(); i-- {
+		if e, _ := n.logEntry(i); len(e.Conf) > 0 {
+			conf = e.Conf
+			break
+		}
+	}
+	n.snap = Snapshot{Index: c.Index, Term: t, Data: append([]byte{}, c.Data...), Conf: append([]ID(nil), conf...)}
 	n.log.CompactTo(c.Index, t)
 	return []Action{SaveSnapshot{n.snap.Clone()}}
 }
 
+func (n *Node) logEntry(i Index) (Entry, bool) {
+	if i <= n.log.offset || i > n.log.LastIndex() {
+		return Entry{}, false
+	}
+	return n.log.entries[i-n.log.offset-1], true
+}
+
 func (n *Node) tick() []Action {
 	if n.role == Leader {
-		for _, p := range n.cfg.Peers {
+		for _, p := range n.members {
 			if n.snapWait[p] > 0 {
 				n.snapWait[p]--
 			}
@@ -165,6 +306,9 @@ func (n *Node) tick() []Action {
 			return n.replicateAll()
 		}
 		return nil
+	}
+	if !n.isMember(n.cfg.ID) {
+		return nil // not (or no longer) a member: never campaign
 	}
 	n.electionElapsed++
 	if n.electionElapsed >= n.electionTimeout {
@@ -210,9 +354,10 @@ func (n *Node) becomeLeader() []Action {
 	n.role, n.leader, n.votes = Leader, n.cfg.ID, nil
 	n.heartbeatElapsed = 0
 	n.nextIndex, n.matchIndex, n.snapWait = map[ID]Index{}, map[ID]Index{}, map[ID]int{}
-	for _, p := range n.cfg.Peers {
+	for _, p := range n.members {
 		n.nextIndex[p] = n.log.LastIndex() + 1
 	}
+	n.termStart = n.log.LastIndex() + 1
 	return n.appendLocal(nil)
 }
 
@@ -242,7 +387,7 @@ func (n *Node) appendLocal(data []byte) []Action {
 func (n *Node) advanceCommit() []Action {
 	if n.role == Leader {
 		var m []Index
-		for _, p := range n.cfg.Peers {
+		for _, p := range n.members {
 			m = append(m, n.matchIndex[p])
 		}
 		sort.Slice(m, func(i, j int) bool { return m[i] > m[j] })
@@ -250,6 +395,13 @@ func (n *Node) advanceCommit() []Action {
 		if t, _ := n.log.Term(cand); cand > n.commitIndex && t == n.term {
 			n.commitIndex = cand
 		}
+	}
+	if n.role == Leader && !n.isMember(n.cfg.ID) && n.commitIndex >= n.confIndex {
+		// The change that removed us is committed, so the new configuration
+		// is safe without us. Until now we kept leading without counting
+		// ourselves toward any majority (thesis, section 4.2.2).
+		n.role, n.leader = Follower, 0
+		n.resetElectionTimer()
 	}
 	if n.applied >= n.commitIndex {
 		return nil
@@ -261,7 +413,7 @@ func (n *Node) advanceCommit() []Action {
 
 func (n *Node) replicateAll() []Action {
 	var out []Action
-	for _, p := range n.cfg.Peers {
+	for _, p := range n.members {
 		if p != n.cfg.ID {
 			out = append(out, n.replicateTo(p))
 		}
@@ -294,7 +446,7 @@ func (n *Node) replicateTo(p ID) Action {
 
 func (n *Node) broadcast(k Kind, term Term) []Action {
 	var out []Action
-	for _, p := range n.cfg.Peers {
+	for _, p := range n.members {
 		if p == n.cfg.ID {
 			continue
 		}
@@ -306,6 +458,11 @@ func (n *Node) broadcast(k Kind, term Term) []Action {
 
 func (n *Node) recv(m Message) []Action {
 	var out []Action
+	// A server outside our configuration cannot disturb us: no vote request
+	// of its, real or pre, may even move our term (thesis, section 4.2.3).
+	if (m.Kind == MsgVote || m.Kind == MsgPreVote) && !n.isMember(m.From) {
+		return nil
+	}
 	// Pre-vote messages carry a hypothetical term and must never change ours.
 	isPre := m.Kind == MsgPreVote || m.Kind == MsgPreVoteReply
 	if m.Term > n.term && !isPre {
@@ -437,6 +594,7 @@ func (n *Node) handleAppend(m Message) []Action {
 		rest := CloneEntries(entries[i:])
 		n.log.entries = append(n.log.entries, rest...)
 		out = append(out, AppendLog{After: after, Entries: CloneEntries(rest)})
+		n.refreshConfig() // entries that carry a configuration were dropped or added
 		break
 	}
 	match := m.PrevLogIndex + Index(len(m.Entries))
@@ -462,7 +620,7 @@ func (n *Node) handleAppendReply(m Message) []Action {
 		n.matchIndex[p] = m.MatchIndex
 		n.nextIndex[p] = max(n.nextIndex[p], m.MatchIndex+1)
 		out := n.advanceCommit()
-		if n.nextIndex[p] <= n.log.LastIndex() {
+		if n.role == Leader && n.nextIndex[p] <= n.log.LastIndex() { // we may have stepped down in advanceCommit
 			out = append(out, n.replicateTo(p)) // more to send: keep the pipe moving
 		}
 		return out
@@ -503,6 +661,7 @@ func (n *Node) handleInstallSnapshot(m Message) []Action {
 	snap = snap.Clone()
 	n.snap = snap
 	n.log.CompactTo(snap.Index, snap.Term)
+	n.refreshConfig()
 	n.commitIndex, n.applied = snap.Index, snap.Index
 	return []Action{SaveSnapshot{snap.Clone()}, RestoreSnapshot{snap.Clone()}, Send{reply}}
 }
