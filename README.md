@@ -2,7 +2,7 @@
 
 A distributed key-value database in Go that stays correct while its servers crash, stall and lose contact with each other. It implements the Raft consensus algorithm from scratch, and a simulator that tries to break it.
 
-**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; a replicated key-value state machine (`internal/kv`) applies retried commands exactly once; a linearizability checker (`internal/lin`) validates client histories from random simulations and catches planted bugs; snapshots (log compaction and transfer) work under simulated crashes; the cluster can add or remove one server at a time while it runs (membership), checked in the simulator; servers now talk over TCP and serve clients (`internal/server`, `internal/wire`, `internal/client`); a command-line tool starts local clusters and a test kills real server processes while clients run, then checks what they saw for linearizability; the replay viewer and benchmarks come next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; a replicated key-value state machine (`internal/kv`) applies retried commands exactly once; a linearizability checker (`internal/lin`) validates client histories from random simulations and catches planted bugs; snapshots (log compaction and transfer) work under simulated crashes; the cluster can add or remove one server at a time while it runs (membership), checked in the simulator; servers now talk over TCP and serve clients (`internal/server`, `internal/wire`, `internal/client`); a command-line tool starts local clusters and a test kills real server processes while clients run, then checks what they saw for linearizability; a browser replay viewer draws any simulated run as a timeline (`quorumkv replay`); benchmarks come next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -23,7 +23,7 @@ simulator: one seed -> virtual clock, network and disks -> crashes, partitions, 
 - **Planted bugs:** known mistakes are switched on deliberately to prove that the simulator catches them.
 - **Visual replay:** a browser timeline shows elections, messages and crashes step by step.
 
-Stack: Go, with a small TypeScript replay viewer.
+Stack: Go, with a replay viewer in one self-contained HTML file (plain JavaScript, no build step, no dependencies).
 
 ## Simulator
 
@@ -69,6 +69,16 @@ S=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003
 `quorumkv server -id 1 -peers 1=host:port,2=host:port,3=host:port -data DIR` runs one server by hand. `get`, `delete` and `cas` exit with status 3 when the answer is "no such key" or "not swapped", and 1 on errors such as a timeout. Commands to a cluster with no leader retry until `-timeout` (10 s).
 
 `go test ./cmd/quorumkv` builds the binary and runs real processes: a command-line session with a server killed and restarted, and `TestKillingServersKeepsHistoryLinearizable`, which runs 4 clients doing get, put, delete and compare-and-swap on 3 keys for 12 seconds while a supervisor SIGKILLs and restarts one random server at a time (a majority always stays up), then feeds the recorded history to the same checker as the simulator (`lin.Check` with `kvsim.Model`). The test prints the number of kills and operations. One run (`go test -race -count=1 -v ./cmd/quorumkv`, 4-core Intel Xeon @ 2.30GHz, Go 1.27.5, 2026-12-23) had 11 kills, 27360 completed operations, 0 unresolved, linearizable. The test is skipped with `-short`. It shows that this scenario passed, not that the server is correct under every fault: it only kills processes, it never partitions the network or corrupts the disk (the simulator does that).
+
+### Replay viewer
+
+```
+go run ./cmd/quorumkv replay -seed 5 -bug early-ack -out run.html   # then open run.html in a browser
+```
+
+`quorumkv replay` runs one key-value simulation (`internal/kvsim`, the same one the tests use) with the structured timeline switched on and writes one HTML file: no server, no network, no build. Flags: `-seed`, `-servers`, `-clients`, `-ops`, `-faults` (default on), `-snapshot-every`, `-bug` (a planted bug, so you can watch the checkers catch it) and `-out` (`-` for standard output). The same flags give the same bytes. The page shows one lane per server, coloured by role and labelled with the term; each message is a line from its send time to its arrival time; lost messages and messages cut by a partition end in a cross; crashes and restarts are triangles; partitions are shaded bands. Below the controls: play, step to the previous or next event, a time slider, zoom (wheel) and pan (drag), filters for heartbeats, elections, snapshots and replies, and a table of every server's role, term, commit index, log length and leader at the cursor. Click an event in the list to jump to it. The header says whether the run passed its checks (linearizability, Raft safety, replies, state convergence) and prints the failure when one did not.
+
+How it works: with `sim.Options.Timeline` the world records structured events beside its text trace and a frame of every server's state whenever any of it changes. Recording only reads state, never draws random numbers, and the trace digest is unchanged (`TestTimelineDoesNotChangeTheRun`, `TestRecordingDoesNotChangeTheRun`). Tests also check that every delivery, loss, crash, restart and partition in the text trace has a matching timeline event, that frames follow the live nodes, and that the page's embedded JSON parses and cannot close its own script tag. The drawing code itself is checked by hand in a headless browser (a screenshot of a passing seed and of a failing planted-bug seed, no console errors, 2026-12-23), not by an automated test; the Go tests cannot run JavaScript. Limits: one run per file (a long run with many messages makes a few hundred kilobytes of data), the timeline shows consensus-level events and not individual key-value operations, and the viewer has not been tried on a phone.
 
 ### Key-value store
 

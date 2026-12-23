@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>quorumkv replay</title>
+<style>
+:root{--bg:#fafaf8;--fg:#1d1d1b;--mut:#6b6b66;--line:#d8d8d2;--panel:#fff}
+@media (prefers-color-scheme:dark){:root{--bg:#161614;--fg:#ececE8;--mut:#9a9a92;--line:#34342f;--panel:#1e1e1b}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.4 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+header{padding:10px 14px;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:6px 18px;align-items:baseline}
+h1{font-size:16px;margin:0}
+.ok{color:#1a7f37;font-weight:600}.bad{color:#c62828;font-weight:600}
+.mut{color:var(--mut)}
+#problems{padding:0 14px;color:#c62828}
+#bar{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:8px 14px}
+button{font:inherit;padding:3px 10px;border:1px solid var(--line);background:var(--panel);color:var(--fg);border-radius:4px;cursor:pointer}
+label{white-space:nowrap}
+#wrap{display:flex;flex-wrap:wrap;gap:12px;padding:0 14px 14px}
+#cv{flex:1 1 640px;min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:4px;touch-action:none}
+#side{flex:0 0 330px;max-width:100%}
+table{border-collapse:collapse;width:100%;background:var(--panel);border:1px solid var(--line)}
+td,th{padding:2px 6px;text-align:left;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums}
+#log{margin-top:8px;max-height:260px;overflow:auto;background:var(--panel);border:1px solid var(--line);font:12px/1.5 ui-monospace,monospace}
+#log div{padding:0 6px;cursor:pointer;white-space:nowrap}#log div:hover{background:var(--line)}
+.sw{display:inline-block;width:10px;height:10px;margin-right:4px;border-radius:2px;vertical-align:-1px}
+#legend{padding:0 14px 8px;color:var(--mut);font-size:12px}
+#legend span{margin-right:12px}
+</style></head><body>
+<header><h1>quorumkv replay</h1><span id="meta"></span></header>
+<div id="problems"></div>
+<div id="bar">
+ <button id="play">Play</button><button id="prev">&larr; event</button><button id="next">event &rarr;</button>
+ <label>time <input id="t" type="range" min="0" value="0" style="width:min(380px,60vw)"> <span id="tv"></span></label>
+ <label>speed <select id="spd"><option value="5">5 ticks/s</option><option value="20" selected>20</option><option value="80">80</option><option value="300">300</option></select></label>
+ <label>zoom <input id="zoom" type="range" min="2" max="60" value="12" style="width:100px"></label>
+ <label><input type="checkbox" id="fHB"> heartbeats</label>
+ <label><input type="checkbox" id="fVote" checked> elections</label>
+ <label><input type="checkbox" id="fSnap" checked> snapshots</label>
+ <label><input type="checkbox" id="fRep"> replies</label>
+</div>
+<div id="legend"></div>
+<div id="wrap"><canvas id="cv" height="340"></canvas>
+<div id="side"><table id="nodes"></table><div id="log"></div></div></div>
+<script>
+"use strict";
+const D = /*DATA*/null;
+const TL = D.timeline, IDS = TL.servers, END = Math.max(TL.end, 1);
+const COLORS = {follower:"#8aa0b8","pre-candidate":"#e6c35c",candidate:"#e08a2e",leader:"#2e9e5b",down:"#b0302f"};
+const MSGC = {Vote:"#e08a2e",VoteReply:"#e08a2e",PreVote:"#d6b23a",PreVoteReply:"#d6b23a",Append:"#4f7cc4",AppendReply:"#9bb4de",InstallSnapshot:"#8e44ad"};
+const $ = id => document.getElementById(id);
+const cs = getComputedStyle(document.documentElement);
+let cursor = 0, ppt = 12, x0 = 0, playing = false, last = 0;
+
+$("meta").innerHTML = `seed ${D.seed} &middot; ${D.faults ? "faults on" : "no faults"} &middot; bug: ${D.bug} &middot; ${IDS.length} servers &middot; ${D.ops} operations &middot; ` +
+  `<span class="${D.verdict === "ok" ? "ok" : "bad"}">${D.verdict === "ok" ? "all checks passed" : "CHECK FAILED"}</span> <span class="mut">&middot; trace digest ${D.digest}</span>`;
+$("problems").innerHTML = D.problems.map(p => "<div>" + esc(p) + "</div>").join("");
+$("legend").innerHTML = Object.entries(COLORS).map(([k, c]) => `<span><i class="sw" style="background:${c}"></i>${k}</span>`).join("") +
+  `<span>lines: messages (colour by kind), &times; lost or cut by a partition, shaded band: partition</span>`;
+function esc(s){return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+
+// ---- derived data: role segments per server, partition spans
+const frames = TL.frames;
+function frameAt(t) { // last frame with T <= t
+  let lo = 0, hi = frames.length - 1, r = 0;
+  while (lo <= hi) { const m = (lo + hi) >> 1; if (frames[m].t <= t) { r = m; lo = m + 1 } else hi = m - 1 }
+  return frames[r];
+}
+const segs = {}; // id -> [{a,b,role,term}]
+IDS.forEach((id, i) => {
+  const s = []; let cur = null;
+  frames.forEach(f => {
+    const n = f.nodes[i], role = n.up ? n.role : "down", key = role + ":" + (n.term || 0);
+    if (!cur || cur.key !== key) { if (cur) cur.b = f.t; cur = {a: f.t, b: END, role, term: n.term || 0, key}; s.push(cur) }
+  });
+  segs[id] = s;
+});
+const parts = []; { let open = null;
+  TL.events.forEach(e => {
+    if (e.kind === "partition") { if (open) open.b = e.t; open = {a: e.t, b: END, text: e.detail}; parts.push(open) }
+    else if (e.kind === "heal" && open) { open.b = e.t; open = null }
+  }) }
+const msgs = TL.events.filter(e => e.kind === "send" || e.kind === "lost" || e.kind === "cut");
+const marks = TL.events.filter(e => e.kind === "crash" || e.kind === "restart");
+const evTimes = [...new Set(TL.events.filter(e => e.kind !== "deliver" && e.kind !== "send" && e.kind !== "lost").map(e => e.t))];
+const allTimes = [...new Set(TL.events.map(e => e.t))];
+
+function shown(m) {
+  const k = m.msg;
+  if (k === "Append" && !m.entries && !$("fHB").checked) return false;
+  if (/Vote/.test(k) && !$("fVote").checked) return false;
+  if (/Reply/.test(k) && !$("fRep").checked) return false;
+  if (k === "InstallSnapshot" && !$("fSnap").checked) return false;
+  return true;
+}
+
+// ---- drawing
+const cv = $("cv"), g = cv.getContext("2d"), LANE = 46, TOP = 26, LEFT = 40;
+function laneY(id) { return TOP + IDS.indexOf(id) * LANE + LANE / 2 }
+function X(t) { return LEFT + (t - x0) * ppt }
+function T(x) { return (x - LEFT) / ppt + x0 }
+function draw() {
+  const dpr = devicePixelRatio || 1, w = cv.clientWidth, h = TOP + IDS.length * LANE + 10;
+  cv.style.height = h + "px"; cv.width = w * dpr; cv.height = h * dpr; g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const fg = cs.getPropertyValue("--fg"), mut = cs.getPropertyValue("--mut"), line = cs.getPropertyValue("--line");
+  g.clearRect(0, 0, w, h); g.font = "11px system-ui"; g.textBaseline = "middle";
+  const ta = Math.max(0, T(LEFT)), tb = T(w);
+  // partitions
+  parts.forEach(p => { if (p.b < ta || p.a > tb) return; g.fillStyle = "rgba(180,120,200,.13)"; g.fillRect(X(p.a), TOP - 6, X(p.b) - X(p.a), IDS.length * LANE + 6) });
+  // axis
+  g.fillStyle = mut; g.strokeStyle = line; g.textAlign = "center";
+  const step = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000].find(s => s * ppt >= 60) || 5000;
+  for (let t = Math.ceil(ta / step) * step; t <= tb; t += step) { g.beginPath(); g.moveTo(X(t), TOP - 8); g.lineTo(X(t), TOP + IDS.length * LANE); g.stroke(); g.fillText(t, X(t), 10) }
+  // lanes
+  IDS.forEach(id => {
+    const y = laneY(id); g.fillStyle = fg; g.textAlign = "left"; g.fillText("S" + id, 6, y);
+    segs[id].forEach(s => {
+      if (s.b < ta || s.a > tb) return;
+      const xa = Math.max(X(s.a), LEFT), xb = Math.min(X(s.b), w);
+      g.fillStyle = COLORS[s.role] || "#888"; g.fillRect(xa, y - 6, Math.max(xb - xa, 1), 12);
+      if (s.term && X(s.a) >= LEFT && xb - xa > 22) { g.fillStyle = "#fff"; g.textAlign = "left"; g.fillText("t" + s.term, xa + 3, y) }
+    });
+  });
+  // messages
+  const first = lowerBound(msgs, ta - 40);
+  g.lineWidth = 1;
+  for (let i = first; i < msgs.length && msgs[i].t <= tb; i++) {
+    const m = msgs[i]; if (!shown(m)) continue;
+    const ya = laneY(m.from), yb = laneY(m.to), c = MSGC[m.msg] || "#888";
+    g.strokeStyle = c; g.fillStyle = c; g.globalAlpha = m.t > cursor ? .35 : .85;
+    if (m.kind === "send") {
+      g.beginPath(); g.moveTo(X(m.t), ya); g.lineTo(X(m.arrive), yb); g.stroke();
+    } else if (m.kind === "lost") {
+      const xe = X(m.t) + 8; g.beginPath(); g.moveTo(X(m.t), ya); g.lineTo(xe, ya + (yb - ya) * .3); g.stroke(); cross(xe, ya + (yb - ya) * .3, c);
+    } else { cross(X(m.t), yb, "#7b2d8b") }
+  }
+  g.globalAlpha = 1;
+  // crashes
+  marks.forEach(e => { if (e.t < ta || e.t > tb) return; const x = X(e.t), y = laneY(e.to);
+    g.fillStyle = e.kind === "crash" ? "#b0302f" : "#2e9e5b"; g.beginPath();
+    if (e.kind === "crash") { g.moveTo(x - 5, y - 11); g.lineTo(x + 5, y - 11); g.lineTo(x, y - 3) } else { g.moveTo(x - 5, y + 11); g.lineTo(x + 5, y + 11); g.lineTo(x, y + 3) } g.fill() });
+  // cursor
+  g.strokeStyle = fg; g.lineWidth = 1.5; g.beginPath(); g.moveTo(X(cursor), TOP - 8); g.lineTo(X(cursor), TOP + IDS.length * LANE); g.stroke(); g.lineWidth = 1;
+}
+function cross(x, y, c) { g.strokeStyle = c; g.beginPath(); g.moveTo(x - 3, y - 3); g.lineTo(x + 3, y + 3); g.moveTo(x + 3, y - 3); g.lineTo(x - 3, y + 3); g.stroke() }
+function lowerBound(a, t) { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m].t < t) lo = m + 1; else hi = m } return lo }
+
+// ---- side panel
+function panel() {
+  const f = frameAt(cursor);
+  $("nodes").innerHTML = "<tr><th>server</th><th>state</th><th>term</th><th>commit</th><th>log</th><th>leader</th></tr>" +
+    f.nodes.map(n => `<tr><td>S${n.id}${n.group ? " <span class=mut>g" + n.group + "</span>" : ""}</td><td><i class="sw" style="background:${COLORS[n.up ? n.role : "down"]}"></i>${n.up ? n.role : "down"}</td><td>${n.up ? n.term : ""}</td><td>${n.up ? n.commit : ""}</td><td>${n.up ? n.last : ""}</td><td>${n.up && n.leader ? "S" + n.leader : ""}</td></tr>`).join("");
+  const i = lowerBound(TL.events, cursor + 1), from = Math.max(0, i - 400);
+  const rows = []; // newest first, hiding what the filters hide
+  for (let k = i - 1; k >= from && rows.length < 40; k--) {
+    const e = TL.events[k]; if (e.kind === "send") continue;
+    if (e.msg && !shown(e)) continue;
+    rows.push(`<div data-t="${e.t}">${String(e.t).padStart(5)}  ${esc(describe(e))}</div>`);
+  }
+  $("log").innerHTML = rows.join("");
+  $("tv").textContent = Math.round(cursor) + " / " + END;
+}
+function describe(e) {
+  switch (e.kind) {
+    case "deliver": return `S${e.from} → S${e.to}  ${e.msg} (term ${e.term})`;
+    case "lost": return `lost: S${e.from} → S${e.to}  ${e.msg}`;
+    case "cut": return `cut by partition: S${e.from} → S${e.to}  ${e.msg}`;
+    case "crash": return `S${e.to} crashes`;
+    case "restart": return `S${e.to} restarts (${e.detail})`;
+    case "partition": return `partition ${e.detail}`;
+    case "heal": return "network heals";
+    case "do": return `S${e.to} is handed ${e.detail.replace("raft.", "")}`;
+  }
+  return e.kind;
+}
+$("log").onclick = ev => { const d = ev.target.closest("[data-t]"); if (d) seek(+d.dataset.t) };
+
+// ---- interaction
+function seek(t) { cursor = Math.min(Math.max(t, 0), END); $("t").value = cursor; follow(); panel(); draw() }
+function follow() { const w = cv.clientWidth; if (X(cursor) < LEFT || X(cursor) > w - 20) x0 = Math.max(0, cursor - (w - LEFT) / ppt * .2) }
+$("t").max = END; $("t").oninput = e => seek(+e.target.value);
+$("zoom").oninput = e => { const t = T(cv.clientWidth / 2); ppt = +e.target.value / 4; x0 = Math.max(0, t - (cv.clientWidth / 2 - LEFT) / ppt); draw() };
+ppt = +$("zoom").value / 4;
+["fHB", "fVote", "fSnap", "fRep"].forEach(id => $(id).onchange = () => { panel(); draw() });
+$("next").onclick = () => { const i = allTimes.findIndex(t => t > cursor); if (i >= 0) seek(allTimes[i]) };
+$("prev").onclick = () => { let r = 0; for (const t of allTimes) { if (t < cursor) r = t; else break } seek(r) };
+$("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; last = performance.now(); if (playing) requestAnimationFrame(tick) };
+function tick(now) { if (!playing) return; cursor += (now - last) / 1000 * +$("spd").value; last = now; if (cursor >= END) { cursor = END; playing = false; $("play").textContent = "Play" } seek(cursor); if (playing) requestAnimationFrame(tick) }
+cv.onclick = e => { const r = cv.getBoundingClientRect(); if (e.clientX - r.left > LEFT) seek(T(e.clientX - r.left)) };
+let drag = null;
+cv.onpointerdown = e => { drag = {x: e.clientX, x0, moved: false}; cv.setPointerCapture(e.pointerId) };
+cv.onpointermove = e => { if (!drag) return; const dx = e.clientX - drag.x; if (Math.abs(dx) > 4) drag.moved = true; if (drag.moved) { x0 = Math.max(0, drag.x0 - dx / ppt); draw() } };
+cv.onpointerup = () => { setTimeout(() => drag = null, 0) };
+cv.addEventListener("click", e => { if (drag && drag.moved) e.stopImmediatePropagation() }, true);
+cv.onwheel = e => { e.preventDefault(); const r = cv.getBoundingClientRect(), t = T(e.clientX - r.left); ppt = Math.min(15, Math.max(.5, ppt * (e.deltaY < 0 ? 1.15 : 1 / 1.15))); x0 = Math.max(0, t - (e.clientX - r.left - LEFT) / ppt); $("zoom").value = ppt * 4; draw() };
+addEventListener("resize", draw);
+document.addEventListener("keydown", e => { if (e.key === "ArrowRight") $("next").click(); else if (e.key === "ArrowLeft") $("prev").click(); else if (e.key === " " && e.target.tagName !== "BUTTON") { e.preventDefault(); $("play").click() } });
+// start on the first leader, if there is one, so the page opens on something
+{ const f = frames.find(f => f.nodes.some(n => n.role === "leader")); ppt = Math.min(15, Math.max(.5, (cv.clientWidth - LEFT) / Math.min(END, 400))); $("zoom").value = ppt * 4; seek(f ? f.t : 0) }
+</script></body></html>
