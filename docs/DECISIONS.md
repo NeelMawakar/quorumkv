@@ -97,3 +97,6 @@ Each peer has a 256-message queue and a dial timeout. If the peer is down the qu
 
 ## Server: waiters are per request and fail on loss of leadership
 A client request on the leader waits for its (client, seq) to be applied. If the server stops being leader, every waiter is told "not leader"; the command may still commit under the new leader, which is safe because the client retries with the same sequence number and the session table answers from the stored reply. A waiter whose client went away is swept after twice the request timeout.
+
+## Real cluster: the test drives the same binary users run
+The kill test goes through `quorumkv cluster` (stdin commands `kill N`, `start N`) and the `internal/client` library, not through in-process servers, so process startup, flags, the directory lock and fsync-then-crash recovery are all exercised. SIGKILL is the fault because it is the one a process cannot handle: whatever was acknowledged must already be on disk. Trade-off: it is wall-clock based and so not replayable like the simulator; a failure here should be reproduced in the simulator. A client whose command got no answer before its deadline stops its session (its last operation is recorded as pending and may or may not have run), because sending another command would make it unclear what the first one did.
