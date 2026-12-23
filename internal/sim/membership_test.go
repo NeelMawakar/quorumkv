@@ -259,11 +259,15 @@ func TestRandomMembershipChangesUnderFaults(t *testing.T) {
 				if l := leaderNode(w); l != nil && !add && len(l.Members()) <= 2 {
 					break
 				}
-				if l := leaderNode(w); l != nil && !add && l.Leader() == id {
-					removedLeaders++
+				leads := false
+				if l := leaderNode(w); l != nil {
+					leads = l.Leader() == id
 				}
 				if change(w, add, id) {
 					changes++
+					if !add && leads {
+						removedLeaders++
+					}
 				}
 			case 2:
 				ids := w.IDs()

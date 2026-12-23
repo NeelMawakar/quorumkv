@@ -247,3 +247,48 @@ func TestConfigEntryIsCopiedAtEveryBoundary(t *testing.T) {
 		t.Fatalf("log shares memory with actions: %v", es[0].Conf)
 	}
 }
+
+func TestReAddedServerStartsFromNothing(t *testing.T) {
+	n := committedLeader(t)
+	ack(n, 3, 1)
+	n.Step(ChangeConfig{Peers: []ID{1, 2}})
+	ack(n, 2, 2)
+	if n.CommitIndex() != 2 {
+		t.Fatalf("commit %d", n.CommitIndex())
+	}
+	n.Step(ChangeConfig{Peers: []ID{1, 2, 3}})
+	if n.matchIndex[3] != 0 || n.nextIndex[3] != n.Log().LastIndex()+1 {
+		t.Fatalf("server 3 kept stale progress: match %d next %d", n.matchIndex[3], n.nextIndex[3])
+	}
+	ack(n, 2, 3) // 1 and 2 hold index 3; the stale ack from 3 must not count
+	if n.CommitIndex() != 3 {
+		t.Fatalf("1 and 2 are a majority of 3 once 2 acks; commit %d", n.CommitIndex())
+	}
+}
+
+func TestVoteRepliesFromNonMembersDoNotCount(t *testing.T) {
+	n, _ := New(Config{ID: 1, Peers: []ID{1, 2, 3}})
+	n.role, n.votes = PreCandidate, map[ID]bool{1: true}
+	n.Step(Recv{Message{Kind: MsgPreVoteReply, From: 9, To: 1, Term: 1, Granted: true}})
+	if n.Role() != PreCandidate || n.votes[9] {
+		t.Fatal("a stranger's pre-vote counted")
+	}
+	n.role, n.term, n.votes = Candidate, 1, map[ID]bool{1: true}
+	n.Step(Recv{Message{Kind: MsgVoteReply, From: 9, To: 1, Term: 1, Granted: true}})
+	if n.votes[9] || n.Role() != Candidate {
+		t.Fatal("a stranger's vote counted")
+	}
+}
+
+func TestInvalidDurableConfigurationIsRejected(t *testing.T) {
+	for _, c := range [][]ID{{1, 1}, {0, 1}} {
+		es := entries(1)
+		es[0].Data, es[0].Conf = nil, c
+		if _, err := New(Config{ID: 1, Peers: []ID{1}, Durable: Durable{Log: es}}); err == nil {
+			t.Errorf("log config %v accepted", c)
+		}
+		if _, err := New(Config{ID: 1, Peers: []ID{1}, Durable: Durable{Snapshot: Snapshot{Index: 1, Term: 1, Conf: c}}}); err == nil {
+			t.Errorf("snapshot config %v accepted", c)
+		}
+	}
+}

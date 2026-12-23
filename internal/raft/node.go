@@ -114,11 +114,29 @@ func New(cfg Config) (*Node, error) {
 		if e.Index != n.log.offset+Index(i+1) || (i > 0 && e.Term < cfg.Durable.Log[i-1].Term) || (i == 0 && e.Term < n.log.offsetTerm) {
 			return nil, fmt.Errorf("raft: durable log is not a valid log at position %d", i+1)
 		}
+		if len(e.Conf) > 0 && !validConf(e.Conf) {
+			return nil, fmt.Errorf("raft: durable log holds an invalid configuration at %d", e.Index)
+		}
 		n.log.entries = append(n.log.entries, e)
+	}
+	if len(n.snap.Conf) > 0 && !validConf(n.snap.Conf) {
+		return nil, fmt.Errorf("raft: durable snapshot holds an invalid configuration")
 	}
 	n.refreshConfig()
 	n.resetElectionTimer()
 	return n, nil
+}
+
+// validConf reports whether ids is a usable server list: no zero, no repeats.
+func validConf(ids []ID) bool {
+	seen := map[ID]bool{}
+	for _, p := range ids {
+		if p == 0 || seen[p] {
+			return false
+		}
+		seen[p] = true
+	}
+	return len(ids) > 0
 }
 
 // refreshConfig recomputes the configuration from the log, which is the only
@@ -139,9 +157,19 @@ func (n *Node) refreshConfig() {
 		n.members = n.cfg.Peers
 	}
 	if n.role == Leader {
+		// Forget what we knew about servers that left, so one that is added
+		// again starts from nothing: its old match index describes a disk
+		// that may no longer exist.
+		for p := range n.nextIndex {
+			if p != n.cfg.ID && !n.isMember(p) {
+				delete(n.nextIndex, p)
+				delete(n.matchIndex, p)
+				delete(n.snapWait, p)
+			}
+		}
 		for _, p := range n.members {
 			if _, ok := n.nextIndex[p]; !ok {
-				n.nextIndex[p] = n.log.LastIndex() + 1
+				n.nextIndex[p], n.matchIndex[p] = n.log.LastIndex()+1, 0
 			}
 		}
 	}
@@ -520,7 +548,7 @@ func (n *Node) handlePreVote(m Message) []Action {
 }
 
 func (n *Node) handlePreVoteReply(m Message) []Action {
-	if n.role != PreCandidate || m.Term != n.term+1 {
+	if n.role != PreCandidate || m.Term != n.term+1 || !n.isMember(m.From) {
 		return nil // stale reply from an earlier attempt
 	}
 	if m.Granted {
@@ -533,7 +561,7 @@ func (n *Node) handlePreVoteReply(m Message) []Action {
 }
 
 func (n *Node) handleVoteReply(m Message) []Action {
-	if n.role != Candidate || m.Term != n.term {
+	if n.role != Candidate || m.Term != n.term || !n.isMember(m.From) {
 		return nil
 	}
 	if m.Granted {
