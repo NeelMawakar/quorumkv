@@ -58,6 +58,9 @@ type Config struct {
 	// log after this many applied entries (0: never).
 	SnapshotEvery int
 	Bug           Bug
+	// Record keeps a structured timeline of the run (Outcome.Timeline) for the
+	// replay viewer. It does not change the run: TraceDigest stays the same.
+	Record bool
 }
 
 // Outcome is everything a run produced.
@@ -72,6 +75,7 @@ type Outcome struct {
 	Snapshots   int   // snapshots servers saved
 	Installs    int   // snapshots a server loaded mid-run because a leader sent one
 	TraceDigest uint64
+	Timeline    *sim.Timeline // set when Config.Record is on
 }
 
 // Failed reports whether any check found a problem.
@@ -150,7 +154,7 @@ func Run(cfg Config) Outcome {
 		drop = 0.1
 	}
 	w, err := sim.NewWorld(sim.Options{Seed: cfg.Seed, IDs: ids, New: factory, MinDelay: 1, MaxDelay: 3,
-		DropRate: drop, DupRate: 0.05, NoSync: cfg.Bug == NoSync, ExternalState: true})
+		DropRate: drop, DupRate: 0.05, NoSync: cfg.Bug == NoSync, ExternalState: true, Timeline: cfg.Record})
 	if err != nil {
 		panic(err)
 	}
@@ -215,6 +219,7 @@ func Run(cfg Config) Outcome {
 	}
 	r.out.Lin = lin.Check(Model, r.out.History)
 	r.out.TraceDigest = w.Digest()
+	r.out.Timeline = w.Timeline()
 	return r.out
 }
 
@@ -430,4 +435,14 @@ var Model = lin.Model{
 	},
 	Key:       func(s any) string { return fmt.Sprintf("%v/%s", s.(regState).present, s.(regState).value) },
 	Partition: func(in any) string { return in.(kv.Command).Key },
+}
+
+// ParseBug turns a name printed by Bug.String back into the bug.
+func ParseBug(name string) (Bug, error) {
+	for b := Bug(0); b <= SnapshotNoSessions; b++ {
+		if b.String() == name {
+			return b, nil
+		}
+	}
+	return 0, fmt.Errorf("unknown bug %q (want none, no-sessions, local-reads, early-ack, no-sync or snapshot-no-sessions)", name)
 }

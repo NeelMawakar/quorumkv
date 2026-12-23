@@ -2,6 +2,7 @@
 //
 //	quorumkv server  -id 1 -peers 1=:7001,2=:7002,3=:7003 -data /tmp/n1
 //	quorumkv cluster -n 3 -dir /tmp/qkv            (kill and restart servers from stdin)
+//	quorumkv replay -seed 7 -out run.html          (browser timeline of a simulated run)
 //	quorumkv put|get|delete|cas -servers :7001,:7002,:7003 key [value]
 package main
 
@@ -13,6 +14,7 @@ import (
 const usage = `usage:
   quorumkv server  -id N -peers 1=addr,2=addr,... -data DIR [flags]
   quorumkv cluster [-n 3] [-base-port 7001] [-dir DIR]
+  quorumkv replay  [-seed N] [-bug NAME] [-out run.html]
   quorumkv get     -servers a,b,c KEY
   quorumkv put     -servers a,b,c KEY VALUE
   quorumkv delete  -servers a,b,c KEY
@@ -30,6 +32,8 @@ func main() {
 		err = runServer(args)
 	case "cluster":
 		err = runCluster(args, os.Stdin, os.Stdout)
+	case "replay":
+		err = runReplay(args, os.Stdout)
 	case "get", "put", "delete", "cas":
 		err = runClient(cmd, args, os.Stdout, os.Stderr)
 	case "help", "-h", "--help":

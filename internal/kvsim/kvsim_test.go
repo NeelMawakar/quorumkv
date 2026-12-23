@@ -149,3 +149,25 @@ func TestSnapshotRunsReplayExactly(t *testing.T) {
 		t.Fatal("same seed gave different runs")
 	}
 }
+
+func TestRecordingDoesNotChangeTheRun(t *testing.T) {
+	a := Run(Config{Seed: 21, Faults: true, SnapshotEvery: 5})
+	b := Run(Config{Seed: 21, Faults: true, SnapshotEvery: 5, Record: true})
+	if a.TraceDigest != b.TraceDigest || len(a.History) != len(b.History) || a.Timeline != nil {
+		t.Fatal("recording changed the run, or a timeline appeared without Record")
+	}
+	if b.Timeline == nil || len(b.Timeline.Events) == 0 || len(b.Timeline.Frames) == 0 {
+		t.Fatal("no timeline recorded")
+	}
+}
+
+func TestParseBugRoundTrips(t *testing.T) {
+	for b := Bug(0); b <= SnapshotNoSessions; b++ {
+		if got, err := ParseBug(b.String()); err != nil || got != b {
+			t.Fatalf("%v: got %v, %v", b, got, err)
+		}
+	}
+	if _, err := ParseBug("nope"); err == nil {
+		t.Fatal("unknown bug accepted")
+	}
+}

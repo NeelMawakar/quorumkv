@@ -60,6 +60,9 @@ type Options struct {
 	// NoSync is a planted bug for testing the checkers: servers acknowledge
 	// without syncing their log. It must make the safety checks fail.
 	NoSync bool
+	// Timeline records a structured account of the run for the replay viewer
+	// (World.Timeline). It does not change the run.
+	Timeline bool
 }
 
 // Record is one line of the trace.
@@ -132,6 +135,7 @@ type World struct {
 	ids     []raft.ID
 	group   map[raft.ID]int // partition group per server; same group = connected
 	trace   []Record
+	tl      *Timeline
 	actions map[raft.ID]int       // actions performed per server, for CrashAt
 	chain   map[raft.Index]uint64 // the state hash at each index, as first computed by any server
 	// SMErr is the first disagreement between servers' state hashes, or a
@@ -162,11 +166,15 @@ func NewWorld(o Options) (*World, error) {
 		chain:   map[raft.Index]uint64{0: 0},
 	}
 	sort.Slice(w.ids, func(i, j int) bool { return w.ids[i] < w.ids[j] })
+	if o.Timeline {
+		w.tl = &Timeline{Servers: append([]raft.ID(nil), w.ids...)}
+	}
 	for _, id := range w.ids {
 		w.servers[id] = &server{proc: o.New(id, raft.Durable{}), up: true, synced: append([]byte(nil), wal.Header...)}
 		w.begin(w.servers[id], raft.Snapshot{})
 		w.schedule(item{at: 1, to: id, tick: true})
 	}
+	w.snap()
 	return w, nil
 }
 
@@ -310,10 +318,17 @@ func (w *World) Partition(groups ...[]raft.ID) {
 		}
 	}
 	w.log("partition %v", groups)
+	w.emit(Event{Kind: "partition", Detail: groupsText(groups)})
+	w.snap()
 }
 
 // Heal reconnects everyone.
-func (w *World) Heal() { w.group = map[raft.ID]int{}; w.log("heal") }
+func (w *World) Heal() {
+	w.group = map[raft.ID]int{}
+	w.log("heal")
+	w.emit(Event{Kind: "heal"})
+	w.snap()
+}
 
 func (w *World) connected(a, b raft.ID) bool { return w.group[a] == w.group[b] }
 
@@ -338,6 +353,8 @@ func (w *World) Crash(id raft.ID) {
 	}
 	s.pending = nil
 	w.log("crash %d", id)
+	w.emit(Event{Kind: "crash", To: id})
+	w.snap()
 }
 
 // Restart boots a crashed server from its disk.
@@ -358,6 +375,8 @@ func (w *World) Restart(id raft.ID) {
 	w.begin(s, d.Snapshot)
 	w.log("restart %d term=%d vote=%d snapshot=%d log=%d", id, d.Term, d.VotedFor, d.Snapshot.Index, len(d.Log))
 	w.schedule(item{at: w.now + 1, to: id, tick: true})
+	w.emit(Event{Kind: "restart", To: id, Detail: fmt.Sprintf("term %d, log %d", d.Term, len(d.Log))})
+	w.snap()
 }
 
 // Step processes the next event. It reports false when nothing is scheduled.
@@ -369,6 +388,10 @@ func (w *World) step(limit int64) bool {
 		it := heap.Pop(&w.q).(item)
 		s := w.servers[it.to]
 		if !s.up || it.gen != s.gen {
+			if !it.tick && w.tl != nil { // timeline only: the text trace never recorded this drop
+				w.tl.Events = append(w.tl.Events, Event{T: it.at, Kind: "dead", From: it.msg.From, To: it.to,
+					Msg: it.msg.Kind.String(), Term: it.msg.Term, Entries: len(it.msg.Entries)})
+			}
 			continue // target crashed after this was scheduled
 		}
 		w.now = it.at
@@ -379,10 +402,12 @@ func (w *World) step(limit int64) bool {
 		} else {
 			if !w.connected(it.msg.From, it.to) {
 				w.log("drop(partition) %s %d->%d", it.msg.Kind, it.msg.From, it.to)
+				w.emit(Event{Kind: "cut", From: it.msg.From, To: it.to, Msg: it.msg.Kind.String(), Term: it.msg.Term, Entries: len(it.msg.Entries)})
 				continue
 			}
 			ev = raft.Recv{Msg: it.msg}
 			w.log("deliver %s %d->%d t=%d", it.msg.Kind, it.msg.From, it.to, it.msg.Term)
+			w.emit(Event{Kind: "deliver", From: it.msg.From, To: it.to, Msg: it.msg.Kind.String(), Term: it.msg.Term, Entries: len(it.msg.Entries)})
 		}
 		w.apply(it.to, s, s.proc.Step(ev))
 		w.observe()
@@ -470,6 +495,7 @@ func (w *World) send(m raft.Message) {
 	copies := 1
 	if w.rng.Float64() < w.opt.DropRate {
 		w.log("drop(loss) %s %d->%d", m.Kind, m.From, m.To)
+		w.emit(Event{Kind: "lost", From: m.From, To: m.To, Msg: m.Kind.String(), Term: m.Term, Entries: len(m.Entries)})
 		return
 	}
 	if w.rng.Float64() < w.opt.DupRate {
@@ -478,6 +504,7 @@ func (w *World) send(m raft.Message) {
 	for i := 0; i < copies; i++ {
 		d := w.opt.MinDelay + w.rng.IntN(w.opt.MaxDelay-w.opt.MinDelay+1)
 		w.schedule(item{at: w.now + int64(d), to: m.To, msg: m})
+		w.emit(Event{Kind: "send", From: m.From, To: m.To, Msg: m.Kind.String(), Term: m.Term, Entries: len(m.Entries), Arrive: w.now + int64(d)})
 	}
 }
 
@@ -487,6 +514,9 @@ func (w *World) Do(id raft.ID, ev raft.Event) bool {
 	s := w.servers[id]
 	if s == nil || !s.up {
 		return false
+	}
+	if _, tick := ev.(raft.Tick); !tick {
+		w.emit(Event{Kind: "do", To: id, Detail: fmt.Sprintf("%T", ev)})
 	}
 	w.apply(id, s, s.proc.Step(ev))
 	w.observe()
@@ -525,6 +555,7 @@ func (w *World) Digest() uint64 {
 }
 
 func (w *World) observe() {
+	w.snap()
 	if w.Observe != nil {
 		w.Observe(w)
 	}
