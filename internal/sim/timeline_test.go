@@ -126,3 +126,19 @@ func TestTimelineFramesTrackServerState(t *testing.T) {
 		}
 	}
 }
+
+func TestTimelineRecordsMessagesThatReachACrashedServer(t *testing.T) {
+	tl := timelineWorld(t, true).Timeline()
+	dead := 0
+	for _, e := range tl.Events {
+		if e.Kind == "dead" {
+			dead++
+			if e.Msg == "" || e.To == 0 {
+				t.Fatalf("incomplete event %+v", e)
+			}
+		}
+	}
+	if dead == 0 {
+		t.Fatal("a leader crashed with traffic in flight, yet no message was recorded as arriving at a dead server")
+	}
+}

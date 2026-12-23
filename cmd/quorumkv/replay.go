@@ -19,7 +19,7 @@ var replayPage string
 // replayData is what the page reads: the run's settings, what the checkers
 // said, and the timeline.
 type replayData struct {
-	Seed      uint64        `json:"seed"`
+	Seed      uint64        `json:"seed,string"` // a string: JavaScript numbers lose digits above 2^53
 	Bug       string        `json:"bug"`
 	Faults    bool          `json:"faults"`
 	Verdict   string        `json:"verdict"`

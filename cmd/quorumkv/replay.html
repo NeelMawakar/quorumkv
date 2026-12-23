@@ -51,7 +51,7 @@ const $ = id => document.getElementById(id);
 const cs = getComputedStyle(document.documentElement);
 let cursor = 0, ppt = 12, x0 = 0, playing = false, last = 0;
 
-$("meta").innerHTML = `seed ${D.seed} &middot; ${D.faults ? "faults on" : "no faults"} &middot; bug: ${D.bug} &middot; ${IDS.length} servers &middot; ${D.ops} operations &middot; ` +
+$("meta").innerHTML = `seed ${esc(D.seed)} &middot; ${D.faults ? "faults on" : "no faults"} &middot; bug: ${D.bug} &middot; ${IDS.length} servers &middot; ${D.ops} operations &middot; ` +
   `<span class="${D.verdict === "ok" ? "ok" : "bad"}">${D.verdict === "ok" ? "all checks passed" : "CHECK FAILED"}</span> <span class="mut">&middot; trace digest ${D.digest}</span>`;
 $("problems").innerHTML = D.problems.map(p => "<div>" + esc(p) + "</div>").join("");
 $("legend").innerHTML = Object.entries(COLORS).map(([k, c]) => `<span><i class="sw" style="background:${c}"></i>${k}</span>`).join("") +
@@ -79,9 +79,8 @@ const parts = []; { let open = null;
     if (e.kind === "partition") { if (open) open.b = e.t; open = {a: e.t, b: END, text: e.detail}; parts.push(open) }
     else if (e.kind === "heal" && open) { open.b = e.t; open = null }
   }) }
-const msgs = TL.events.filter(e => e.kind === "send" || e.kind === "lost" || e.kind === "cut");
+const msgs = TL.events.filter(e => e.kind === "send" || e.kind === "lost" || e.kind === "cut" || e.kind === "dead");
 const marks = TL.events.filter(e => e.kind === "crash" || e.kind === "restart");
-const evTimes = [...new Set(TL.events.filter(e => e.kind !== "deliver" && e.kind !== "send" && e.kind !== "lost").map(e => e.t))];
 const allTimes = [...new Set(TL.events.map(e => e.t))];
 
 function shown(m) {
@@ -131,7 +130,7 @@ function draw() {
       g.beginPath(); g.moveTo(X(m.t), ya); g.lineTo(X(m.arrive), yb); g.stroke();
     } else if (m.kind === "lost") {
       const xe = X(m.t) + 8; g.beginPath(); g.moveTo(X(m.t), ya); g.lineTo(xe, ya + (yb - ya) * .3); g.stroke(); cross(xe, ya + (yb - ya) * .3, c);
-    } else { cross(X(m.t), yb, "#7b2d8b") }
+    } else { cross(X(m.t), yb, m.kind === "dead" ? "#b0302f" : "#7b2d8b") }
   }
   g.globalAlpha = 1;
   // crashes
@@ -148,7 +147,7 @@ function lowerBound(a, t) { let lo = 0, hi = a.length; while (lo < hi) { const m
 function panel() {
   const f = frameAt(cursor);
   $("nodes").innerHTML = "<tr><th>server</th><th>state</th><th>term</th><th>commit</th><th>log</th><th>leader</th></tr>" +
-    f.nodes.map(n => `<tr><td>S${n.id}${n.group ? " <span class=mut>g" + n.group + "</span>" : ""}</td><td><i class="sw" style="background:${COLORS[n.up ? n.role : "down"]}"></i>${n.up ? n.role : "down"}</td><td>${n.up ? n.term : ""}</td><td>${n.up ? n.commit : ""}</td><td>${n.up ? n.last : ""}</td><td>${n.up && n.leader ? "S" + n.leader : ""}</td></tr>`).join("");
+    f.nodes.map(n => `<tr><td>S${n.id}${n.group ? " <span class=mut>g" + n.group + "</span>" : ""}</td><td><i class="sw" style="background:${(COLORS[n.up ? n.role : "down"] || "#888")}"></i>${n.up ? n.role : "down"}</td><td>${n.up ? n.term : ""}</td><td>${n.up ? n.commit : ""}</td><td>${n.up ? n.last : ""}</td><td>${n.up && n.leader ? "S" + n.leader : ""}</td></tr>`).join("");
   const i = lowerBound(TL.events, cursor + 1), from = Math.max(0, i - 400);
   const rows = []; // newest first, hiding what the filters hide
   for (let k = i - 1; k >= from && rows.length < 40; k--) {
@@ -163,6 +162,7 @@ function describe(e) {
   switch (e.kind) {
     case "deliver": return `S${e.from} → S${e.to}  ${e.msg} (term ${e.term})`;
     case "lost": return `lost: S${e.from} → S${e.to}  ${e.msg}`;
+    case "dead": return `arrived at crashed S${e.to}: S${e.from} → S${e.to}  ${e.msg}`;
     case "cut": return `cut by partition: S${e.from} → S${e.to}  ${e.msg}`;
     case "crash": return `S${e.to} crashes`;
     case "restart": return `S${e.to} restarts (${e.detail})`;
@@ -183,7 +183,7 @@ ppt = +$("zoom").value / 4;
 ["fHB", "fVote", "fSnap", "fRep"].forEach(id => $(id).onchange = () => { panel(); draw() });
 $("next").onclick = () => { const i = allTimes.findIndex(t => t > cursor); if (i >= 0) seek(allTimes[i]) };
 $("prev").onclick = () => { let r = 0; for (const t of allTimes) { if (t < cursor) r = t; else break } seek(r) };
-$("play").onclick = () => { playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; last = performance.now(); if (playing) requestAnimationFrame(tick) };
+$("play").onclick = () => { playing = !playing; if (playing && cursor >= END) cursor = 0; $("play").textContent = playing ? "Pause" : "Play"; last = performance.now(); if (playing) requestAnimationFrame(tick) };
 function tick(now) { if (!playing) return; cursor += (now - last) / 1000 * +$("spd").value; last = now; if (cursor >= END) { cursor = END; playing = false; $("play").textContent = "Play" } seek(cursor); if (playing) requestAnimationFrame(tick) }
 cv.onclick = e => { const r = cv.getBoundingClientRect(); if (e.clientX - r.left > LEFT) seek(T(e.clientX - r.left)) };
 let drag = null;

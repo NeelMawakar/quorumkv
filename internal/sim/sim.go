@@ -388,6 +388,10 @@ func (w *World) step(limit int64) bool {
 		it := heap.Pop(&w.q).(item)
 		s := w.servers[it.to]
 		if !s.up || it.gen != s.gen {
+			if !it.tick && w.tl != nil { // timeline only: the text trace never recorded this drop
+				w.tl.Events = append(w.tl.Events, Event{T: it.at, Kind: "dead", From: it.msg.From, To: it.to,
+					Msg: it.msg.Kind.String(), Term: it.msg.Term, Entries: len(it.msg.Entries)})
+			}
 			continue // target crashed after this was scheduled
 		}
 		w.now = it.at

@@ -19,7 +19,7 @@ type Timeline struct {
 
 // Event is one thing that happened. Kinds: "send" (a message left From and
 // will reach To at Arrive), "lost" (the network dropped it when sent),
-// "deliver", "cut" (dropped at delivery by a partition), "crash", "restart",
+// "deliver", "cut" (dropped at delivery by a partition), "dead" (arrived at a crashed server), "crash", "restart",
 // "partition" (Detail lists the groups), "heal" and "do" (a client or test
 // handed an event to server To; Detail names it).
 type Event struct {
