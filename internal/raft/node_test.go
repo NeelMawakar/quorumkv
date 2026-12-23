@@ -173,3 +173,27 @@ func TestLogBasics(t *testing.T) {
 		t.Fatal("term lookup")
 	}
 }
+
+func TestEntriesStopAtByteLimitButSendAtLeastOne(t *testing.T) {
+	var l Log
+	big := make([]byte, MaxBatchBytes/2+1)
+	for i := 1; i <= 4; i++ {
+		l.Append(1, big)
+	}
+	if got := len(l.Entries(1, 4, 64)); got != 1 {
+		t.Errorf("got %d entries of %d bytes each, want 1 (two would pass the limit)", got, len(big))
+	}
+	l = Log{}
+	l.Append(1, make([]byte, 3*MaxBatchBytes))
+	l.Append(1, nil)
+	if got := len(l.Entries(1, 2, 64)); got != 1 {
+		t.Errorf("an oversized first entry must still be sent alone, got %d entries", got)
+	}
+	l = Log{}
+	for i := 1; i <= 5; i++ {
+		l.Append(1, []byte("x"))
+	}
+	if got := len(l.Entries(1, 5, 64)); got != 5 {
+		t.Errorf("small entries: got %d, want 5", got)
+	}
+}

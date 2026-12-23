@@ -70,8 +70,23 @@ func (l *Log) Entries(from, to Index, max int) []Entry {
 	if int(to-from)+1 > max {
 		to = from + Index(max) - 1
 	}
-	return CloneEntries(l.entries[from-l.offset-1 : to-l.offset])
+	src := l.entries[from-l.offset-1 : to-l.offset]
+	// Also stop at MaxBatchBytes of data, but always send one entry: a batch
+	// bigger than a transport's frame limit would never get through, and the
+	// leader would rebuild the same batch on every heartbeat.
+	size := 0
+	for i, e := range src {
+		size += len(e.Data) + 16*len(e.Conf)
+		if i > 0 && size > MaxBatchBytes {
+			src = src[:i]
+			break
+		}
+	}
+	return CloneEntries(src)
 }
+
+// MaxBatchBytes is the soft limit on entry data in one Append message.
+const MaxBatchBytes = 8 << 20
 
 // Truncate drops every entry after index i. Compacted entries are committed,
 // so asking to cut below the offset is a bug in the caller.
