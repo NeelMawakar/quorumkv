@@ -2,7 +2,7 @@
 
 A distributed key-value database in Go that stays correct while its servers crash, stall and lose contact with each other. It implements the Raft consensus algorithm from scratch, and a simulator that tries to break it.
 
-**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; a replicated key-value state machine (`internal/kv`) applies retried commands exactly once; a linearizability checker (`internal/lin`) validates client histories from random simulations and catches planted bugs; snapshots (log compaction and transfer) work under simulated crashes; the cluster can add or remove one server at a time while it runs (membership), checked in the simulator; servers now talk over TCP and serve clients (`internal/server`, `internal/wire`, `internal/client`); a command-line tool and a kill-it-while-running test come next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; a replicated key-value state machine (`internal/kv`) applies retried commands exactly once; a linearizability checker (`internal/lin`) validates client histories from random simulations and catches planted bugs; snapshots (log compaction and transfer) work under simulated crashes; the cluster can add or remove one server at a time while it runs (membership), checked in the simulator; servers now talk over TCP and serve clients (`internal/server`, `internal/wire`, `internal/client`); a command-line tool starts local clusters and a test kills real server processes while clients run, then checks what they saw for linearizability; the replay viewer and benchmarks come next. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -52,6 +52,23 @@ A change adds or removes exactly one server (Ongaro's thesis, chapter 4). The le
 `internal/server` is the environment the pure core was written for. One goroutine owns the Raft node, the write-ahead log and the key-value machine; connection goroutines only pass it events, so there are no locks around Raft state. It carries out actions in the order the core returned them and fsyncs the log before anything that depends on it leaves: a message to a peer, applying an entry, answering a client. A server that cannot write or sync its log stops instead of answering. `internal/wire` is the hand-written byte format (4-byte length, type byte, big-endian fields; strict decoding, fuzzed with `go test ./internal/wire -fuzz FuzzDecodeMessage`; a snapshot travels as one frame of at most 64 MiB). Peer messages go over one connection per peer, redialled on error; when the peer is down or the queue is full messages are dropped, which Raft tolerates. A follower answers a client with the leader's address, and `internal/client` follows it, retrying the same command number until it commits, so a retry after a lost reply runs once. On Unix the data directory is locked with `flock`, so a second server on it fails to start, and the lock disappears when a process dies, even by `kill -9` (other systems get no lock; run one server per directory). An Append batch stops at 8 MiB of entry data (always sending at least one entry) so it fits the 64 MiB frame limit; a single command is under about 3 MiB. A client given a fixed `Options.ID` must not reuse sequence numbers across restarts: the server would return the earlier command's stored reply, so only random IDs (the default) are safe for new sessions. The log file is rewritten once it passes `CompactBytes` after a snapshot. `go test -race ./internal/server` starts real servers on loopback with real files and covers elections, redirects, retried commands, leader failure and restart, a whole-cluster restart, snapshot catch-up of a lagging follower, log compaction and garbage input.
 
 Not done here: authentication or encryption (anyone who can reach a port can send commands or fake a peer), changing membership over the network, and read-only requests that skip the log (reads are logged commands).
+
+### Running a cluster
+
+```
+go build -o quorumkv ./cmd/quorumkv
+./quorumkv cluster -n 3 -base-port 7001          # three servers on 127.0.0.1:7001-7003, data in a temp dir
+# in another terminal:
+S=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003
+./quorumkv put -servers $S color blue
+./quorumkv get -servers $S color                 # prints blue
+./quorumkv cas -servers $S color blue green      # exit status 3 if the key held something else
+# back in the cluster terminal, type:  kill 1   (SIGKILL), then  start 1,  list,  quit
+```
+
+`quorumkv server -id 1 -peers 1=host:port,2=host:port,3=host:port -data DIR` runs one server by hand. `get`, `delete` and `cas` exit with status 3 when the answer is "no such key" or "not swapped", and 1 on errors such as a timeout. Commands to a cluster with no leader retry until `-timeout` (10 s).
+
+`go test ./cmd/quorumkv` builds the binary and runs real processes: a command-line session with a server killed and restarted, and `TestKillingServersKeepsHistoryLinearizable`, which runs 4 clients doing get, put, delete and compare-and-swap on 3 keys for 12 seconds while a supervisor SIGKILLs and restarts one random server at a time (a majority always stays up), then feeds the recorded history to the same checker as the simulator (`lin.Check` with `kvsim.Model`). The test prints the number of kills and operations. One run (`go test -race -count=1 -v ./cmd/quorumkv`, 4-core Intel Xeon @ 2.30GHz, Go 1.27.5, 2026-12-23) had 11 kills, 27360 completed operations, 0 unresolved, linearizable. The test is skipped with `-short`. It shows that this scenario passed, not that the server is correct under every fault: it only kills processes, it never partitions the network or corrupts the disk (the simulator does that).
 
 ### Key-value store
 
