@@ -38,7 +38,7 @@ import (
 )
 
 // Header is the file prefix; the last byte is the format version.
-var Header = []byte{'Q', 'K', 'V', 'W', 1}
+var Header = []byte{'Q', 'K', 'V', 'W', 2}
 
 const (
 	kindState  = 1
@@ -69,6 +69,11 @@ func Encode(a raft.Action) ([]byte, error) {
 		for _, e := range a.Entries {
 			p = binary.BigEndian.AppendUint64(p, uint64(e.Term))
 			p = binary.BigEndian.AppendUint64(p, uint64(e.Index))
+			if len(e.Conf) > 0 {
+				p = append(p, 2)
+				p = appendConf(p, e.Conf)
+				continue
+			}
 			if e.Data == nil {
 				p = append(p, 0)
 				continue
@@ -83,6 +88,7 @@ func Encode(a raft.Action) ([]byte, error) {
 		p = binary.BigEndian.AppendUint64(p, uint64(a.Snapshot.Term))
 		p = binary.BigEndian.AppendUint32(p, uint32(len(a.Snapshot.Data)))
 		p = append(p, a.Snapshot.Data...)
+		p = appendConf(p, a.Snapshot.Conf)
 	default:
 		return nil, fmt.Errorf("wal: cannot store %T", a)
 	}
@@ -175,6 +181,7 @@ func apply(d *raft.Durable, body []byte) error {
 	case kindSnap:
 		s := raft.Snapshot{Index: raft.Index(r.u64()), Term: raft.Term(r.u64())}
 		s.Data = append([]byte{}, r.bytes(int(r.u32()))...)
+		s.Conf = r.conf()
 		if r.err != nil {
 			break
 		}
@@ -196,8 +203,17 @@ func apply(d *raft.Durable, body []byte) error {
 		var es []raft.Entry
 		for i := 0; i < count && r.err == nil; i++ {
 			e := raft.Entry{Term: raft.Term(r.u64()), Index: raft.Index(r.u64())}
-			if r.byte() == 1 {
+			switch r.byte() {
+			case 0:
+			case 1:
 				e.Data = append([]byte{}, r.bytes(int(r.u32()))...)
+			case 2:
+				e.Conf = r.conf()
+				if len(e.Conf) == 0 {
+					r.err = errors.New("empty configuration entry")
+				}
+			default:
+				r.err = errors.New("unknown entry tag")
 			}
 			if r.err == nil && e.Index != after+raft.Index(i)+1 {
 				return fmt.Errorf("entry index %d, expected %d", e.Index, after+raft.Index(i)+1)
@@ -248,6 +264,29 @@ func (r *reader) u64() uint64 {
 	}
 	return 0
 }
+
+// conf reads a server list written by appendConf.
+func (r *reader) conf() []raft.ID {
+	n := int(r.u32())
+	if r.err != nil || n > len(r.b)/8 {
+		r.err = errors.New("short record")
+		return nil
+	}
+	var ids []raft.ID
+	for i := 0; i < n; i++ {
+		ids = append(ids, raft.ID(r.u64()))
+	}
+	return ids
+}
+
+func appendConf(p []byte, ids []raft.ID) []byte {
+	p = binary.BigEndian.AppendUint32(p, uint32(len(ids)))
+	for _, id := range ids {
+		p = binary.BigEndian.AppendUint64(p, uint64(id))
+	}
+	return p
+}
+
 func (r *reader) bytes(n int) []byte { return r.take(n) }
 
 // Image returns the bytes of a fresh log file holding exactly d: the header,

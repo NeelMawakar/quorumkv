@@ -1,7 +1,9 @@
 package wal
 
 import (
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,17 +15,19 @@ func snap(idx raft.Index, term raft.Term, data string) raft.Snapshot {
 	return raft.Snapshot{Index: idx, Term: term, Data: []byte(data)}
 }
 
+func withConf(s raft.Snapshot, ids ...raft.ID) raft.Snapshot { s.Conf = ids; return s }
+
 // snapScript is a history with two snapshots: one that keeps the log suffix
 // behind it, one (from a leader's InstallSnapshot) that is ahead of the log and
 // so drops everything. states[i] is what the first i actions recover to.
 func snapScript() ([]raft.Action, []raft.Durable) {
 	acts := []raft.Action{
 		raft.PersistState{Term: 1, VotedFor: 1},
-		raft.AppendLog{After: 0, Entries: []raft.Entry{ent(1, 1, "a"), ent(1, 2, "b"), ent(1, 3, "c"), ent(2, 4, "d")}},
-		raft.SaveSnapshot{Snapshot: snap(2, 1, "state@2")},               // keeps 3, 4
-		raft.AppendLog{After: 4, Entries: []raft.Entry{ent(2, 5, "e")}},  // absolute indexes
-		raft.AppendLog{After: 3, Entries: []raft.Entry{ent(3, 4, "d2")}}, // truncate above the snapshot
-		raft.SaveSnapshot{Snapshot: snap(9, 3, "state@9")},               // ahead of the log: drops all
+		raft.AppendLog{After: 0, Entries: []raft.Entry{ent(1, 1, "a"), ent(1, 2, "b"), raft.Entry{Term: 1, Index: 3, Conf: []raft.ID{1, 2, 3, 4}}, ent(2, 4, "d")}},
+		raft.SaveSnapshot{Snapshot: snap(2, 1, "state@2")},                       // keeps 3, 4
+		raft.AppendLog{After: 4, Entries: []raft.Entry{ent(2, 5, "e")}},          // absolute indexes
+		raft.AppendLog{After: 3, Entries: []raft.Entry{ent(3, 4, "d2")}},         // truncate above the snapshot
+		raft.SaveSnapshot{Snapshot: withConf(snap(9, 3, "state@9"), 1, 2, 3, 4)}, // ahead of the log: drops all
 		raft.AppendLog{After: 9, Entries: []raft.Entry{ent(3, 10, "j")}},
 		raft.SaveSnapshot{Snapshot: snap(10, 3, "state@10")}, // exactly the last entry
 	}
@@ -229,4 +233,82 @@ func TestImageBatchesLargeEntriesUnderTheRecordLimit(t *testing.T) {
 	if d, _, err := Recover(img); err != nil || len(d.Log) != 80 {
 		t.Fatalf("err=%v", err)
 	}
+}
+
+func TestConfigurationEntriesAndSnapshotsRoundTrip(t *testing.T) {
+	d := raft.Durable{
+		Snapshot: withConf(snap(2, 1, "s"), 2, 3, 5),
+		Log:      []raft.Entry{{Term: 1, Index: 3, Conf: []raft.ID{2, 3}}, ent(1, 4, "x")},
+	}
+	img, err := Image(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, valid, err := Recover(img)
+	if err != nil || valid != len(img) || !same(got, d) {
+		t.Fatalf("err=%v got %+v", err, got)
+	}
+	if got.Log[0].Data != nil || len(got.Log[0].Conf) != 2 || got.Snapshot.Conf[2] != 5 {
+		t.Fatalf("configuration lost: %+v", got)
+	}
+}
+
+func TestConfigurationRecordsTornAtEveryByte(t *testing.T) {
+	acts := []raft.Action{
+		raft.AppendLog{After: 0, Entries: []raft.Entry{{Term: 1, Index: 1, Conf: []raft.ID{1, 2, 3}}, {Term: 1, Index: 2, Conf: []raft.ID{1, 2, 3, 4}}}},
+		raft.SaveSnapshot{Snapshot: withConf(snap(2, 1, "s"), 1, 2, 3, 4)},
+	}
+	data, ends := build(t, acts)
+	for cut := len(Header); cut <= len(data); cut++ {
+		d, valid, err := Recover(data[:cut])
+		if err != nil {
+			t.Fatalf("cut %d: %v", cut, err)
+		}
+		switch {
+		case cut < ends[1]:
+			if len(d.Log) != 0 {
+				t.Fatalf("cut %d: partial append applied", cut)
+			}
+		case cut < ends[2]:
+			if len(d.Log) != 2 || d.Snapshot.Index != 0 {
+				t.Fatalf("cut %d: %+v", cut, d)
+			}
+		default:
+			if d.Snapshot.Index != 2 || len(d.Snapshot.Conf) != 4 {
+				t.Fatalf("cut %d: %+v", cut, d)
+			}
+		}
+		_ = valid
+	}
+}
+
+func TestMalformedConfigurationIsCorrupt(t *testing.T) {
+	// An entry tagged as a configuration but listing no servers cannot have
+	// been written by Encode, so it is corruption, not a torn tail.
+	b, _ := Encode(raft.AppendLog{After: 0, Entries: []raft.Entry{{Term: 1, Index: 1, Conf: []raft.ID{1}}}})
+	body := append([]byte{}, b[headLen:]...)
+	body = body[:len(body)-12] // drop the count and the one id
+	body = append(body, 0, 0, 0, 0)
+	rec := frameBody(body)
+	rest, _ := Encode(raft.PersistState{Term: 1})
+	data := append(append(append([]byte{}, Header...), rec...), rest...)
+	if _, _, err := Recover(data); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestOldFormatVersionIsRefused(t *testing.T) {
+	old := append([]byte{}, Header...)
+	old[len(old)-1] = 1
+	if _, _, err := Recover(old); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("version 1 files lack configurations and must not be read as version 2: %v", err)
+	}
+}
+
+// frameBody wraps a record body in the length and checksum header.
+func frameBody(body []byte) []byte {
+	out := binary.BigEndian.AppendUint32(nil, uint32(len(body)))
+	out = binary.BigEndian.AppendUint32(out, crc32.Checksum(out, castagnoli))
+	out = binary.BigEndian.AppendUint32(out, crc32.Checksum(body, castagnoli))
+	return append(out, body...)
 }

@@ -34,10 +34,15 @@ func (r Role) String() string {
 
 // Entry is one log record. Data is opaque to consensus. An entry with nil
 // Data is the no-op a new leader appends so it can commit older entries.
+// An entry with a non-empty Conf is a membership change: it carries the
+// complete new list of servers, has nil Data, and takes effect on a server as
+// soon as the entry is in its log, committed or not (Ongaro's thesis, ch. 4).
+// State machines ignore it like a no-op.
 type Entry struct {
 	Term  Term
 	Index Index
 	Data  []byte
+	Conf  []ID
 }
 
 // Message is a peer-to-peer RPC from the paper. Responses reuse the same
@@ -77,6 +82,10 @@ type Snapshot struct {
 	Index Index
 	Term  Term
 	Data  []byte
+	// Conf is the cluster configuration in force at Index, so that a server
+	// can learn the membership from a snapshot after the entries that set it
+	// were compacted. Empty means the configuration the node started with.
+	Conf []ID
 }
 
 // Kind identifies the RPC.
@@ -140,6 +149,14 @@ func (Tick) isEvent()    {}
 func (Recv) isEvent()    {}
 func (Propose) isEvent() {}
 func (Compact) isEvent() {}
+
+// ChangeConfig asks a leader to move to a new list of servers. It must add or
+// remove exactly one server; see Node.CheckChange for the other conditions. A
+// request that cannot be accepted is ignored, so callers check first and
+// retry later.
+type ChangeConfig struct{ Peers []ID }
+
+func (ChangeConfig) isEvent() {}
 
 // Action is something the node asks its environment to do.
 type Action interface{ isAction() }
@@ -205,6 +222,7 @@ func (s Snapshot) Clone() Snapshot {
 	if s.Data != nil {
 		s.Data = append([]byte{}, s.Data...)
 	}
+	s.Conf = append([]ID(nil), s.Conf...)
 	return s
 }
 
@@ -222,6 +240,9 @@ func CloneEntries(es []Entry) []Entry {
 		out[i] = e
 		if e.Data != nil {
 			out[i].Data = append([]byte{}, e.Data...)
+		}
+		if e.Conf != nil {
+			out[i].Conf = append([]ID{}, e.Conf...)
 		}
 	}
 	return out

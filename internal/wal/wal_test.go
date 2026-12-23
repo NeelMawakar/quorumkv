@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/neelmawakar/quorumkv/internal/raft"
@@ -63,12 +64,13 @@ func build(t *testing.T, acts []raft.Action) (data []byte, ends []int) {
 
 func same(a, b raft.Durable) bool {
 	if a.Term != b.Term || a.VotedFor != b.VotedFor || len(a.Log) != len(b.Log) ||
-		a.Snapshot.Index != b.Snapshot.Index || a.Snapshot.Term != b.Snapshot.Term || !bytes.Equal(a.Snapshot.Data, b.Snapshot.Data) {
+		a.Snapshot.Index != b.Snapshot.Index || a.Snapshot.Term != b.Snapshot.Term || !bytes.Equal(a.Snapshot.Data, b.Snapshot.Data) ||
+		!slices.Equal(a.Snapshot.Conf, b.Snapshot.Conf) {
 		return false
 	}
 	for i := range a.Log {
 		x, y := a.Log[i], b.Log[i]
-		if x.Term != y.Term || x.Index != y.Index || !bytes.Equal(x.Data, y.Data) || (x.Data == nil) != (y.Data == nil) {
+		if x.Term != y.Term || x.Index != y.Index || !bytes.Equal(x.Data, y.Data) || (x.Data == nil) != (y.Data == nil) || !slices.Equal(x.Conf, y.Conf) {
 			return false
 		}
 	}
@@ -204,7 +206,7 @@ func TestFileRefusesUseAfterAWriteError(t *testing.T) {
 }
 
 func TestBadHeader(t *testing.T) {
-	for _, h := range [][]byte{[]byte("XKVW\x01"), []byte("QKVW\x02rest"), []byte("Z")} {
+	for _, h := range [][]byte{[]byte("XKVW\x01"), []byte("QKVW\x03rest"), []byte("Z")} {
 		if _, _, err := Recover(h); !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("%q: %v", h, err)
 		}

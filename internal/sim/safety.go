@@ -3,6 +3,8 @@ package sim
 import (
 	"bytes"
 	"fmt"
+	"slices"
+	"sort"
 
 	"github.com/neelmawakar/quorumkv/internal/raft"
 )
@@ -51,7 +53,8 @@ type Safety struct {
 	ledLogs    map[raft.Term]ledLog // the leader's log as last seen
 	steps      int
 	lastCommit map[raft.ID]raft.Index
-	procs      map[raft.ID]Process // to notice restarts
+	procs      map[raft.ID]Process      // to notice restarts
+	confs      map[raft.Index][]raft.ID // committed configuration entries
 }
 
 // Attach installs the checker as the world's observer.
@@ -61,6 +64,7 @@ func (c *Safety) Attach(w *World) {
 	c.ledLogs = map[raft.Term]ledLog{}
 	c.lastCommit = map[raft.ID]raft.Index{}
 	c.procs = map[raft.ID]Process{}
+	c.confs = map[raft.Index][]raft.ID{}
 	w.Observe = func(w *World) {
 		var vs []view
 		for _, id := range w.IDs() {
@@ -123,7 +127,45 @@ func (c *Safety) Steps() int { return c.steps }
 func (c *Safety) Committed() int { return len(c.committed) }
 
 func same(a, b raft.Entry) bool {
-	return a.Term == b.Term && a.Index == b.Index && bytes.Equal(a.Data, b.Data) && (a.Data == nil) == (b.Data == nil)
+	return a.Term == b.Term && a.Index == b.Index && bytes.Equal(a.Data, b.Data) && (a.Data == nil) == (b.Data == nil) && slices.Equal(a.Conf, b.Conf)
+}
+
+// noteConf checks membership safety for a committed configuration entry:
+// configurations that are neighbours in the committed log differ by exactly one
+// server, which is what makes any two consecutive majorities overlap.
+func (c *Safety) noteConf(i raft.Index, conf []raft.ID) error {
+	if _, seen := c.confs[i]; seen {
+		return nil
+	}
+	c.confs[i] = conf
+	var at []raft.Index
+	for k := range c.confs {
+		at = append(at, k)
+	}
+	sort.Slice(at, func(a, b int) bool { return at[a] < at[b] })
+	for k := 1; k < len(at); k++ {
+		if at[k-1] == i || at[k] == i {
+			if d := confDistance(c.confs[at[k-1]], c.confs[at[k]]); d != 1 {
+				return fmt.Errorf("membership: committed configurations at %d and %d differ by %d servers", at[k-1], at[k], d)
+			}
+		}
+	}
+	return nil
+}
+
+// confDistance is the number of servers in one list and not the other.
+func confDistance(a, b []raft.ID) (d int) {
+	for _, x := range a {
+		if !slices.Contains(b, x) {
+			d++
+		}
+	}
+	for _, x := range b {
+		if !slices.Contains(a, x) {
+			d++
+		}
+	}
+	return d
 }
 
 // Check examines one snapshot of the live servers.
@@ -143,6 +185,11 @@ func (c *Safety) Check(vs []view) error {
 				return fmt.Errorf("state machine safety: index %d committed as %v and as %v (server %d)", i, prev, e, v.id)
 			}
 			c.committed[i] = e
+			if len(e.Conf) > 0 {
+				if err := c.noteConf(i, e.Conf); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	for _, v := range vs {
