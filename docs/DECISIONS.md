@@ -88,3 +88,12 @@ A leader that removes itself keeps replicating but does not count its own log to
 
 ## Membership: how it was checked
 `go test -count=1 -run RandomMembership -v ./internal/sim` (4-core Intel Xeon @ 2.30GHz, Go 1.27.5, 2026-12-23): 40 seeds, 99 configuration changes appended, 6 of them removing the sitting leader, with loss, duplication, partitions, mid-step crashes and, on even seeds, a snapshot every 6 entries; the safety checker (five Raft properties, plus "committed configurations differ by exactly one server") held on every step and every run converged. Mutations, done once by hand (anecdotal) and reverted (not reproducible from the repo): allowing a change of two or more servers was caught by the random simulation at seed 9 (leader completeness); dropping the in-flight and own-term guards was **not** caught by it, which needs a rare interleaving, so those two are guarded by `TestOnlyOneChangeInFlight` and `TestNewLeaderMustCommitItsOwnEntryFirst`, which fail under that mutation.
+
+## Server: one goroutine owns everything, and sync comes before exposure
+The Raft node, log file and state machine are touched only by the event loop; sockets only enqueue events. Within one batch of actions, log writes are buffered and `fsync` runs before the first `Send`, the first `Committed` (so a client is never answered from a leader log that is not on disk) and the first `RestoreSnapshot`. Cost: one fsync per batch, no batching across batches or group commit; it is simple and measured later in the benchmarks item. Messages are encoded to bytes inside the loop, because a `Message`'s entries can alias the node's log array, which a later truncation overwrites.
+
+## Server: loss is fine, so queues are bounded and drop
+Each peer has a 256-message queue and a dial timeout. If the peer is down the queued messages are dropped rather than retried, since Raft re-sends whatever is missing on the next heartbeat. This avoids unbounded memory and head-of-line blocking behind a dead peer. Trade-off: after a long outage a leader with a big backlog resumes from heartbeats, not from a burst.
+
+## Server: waiters are per request and fail on loss of leadership
+A client request on the leader waits for its (client, seq) to be applied. If the server stops being leader, every waiter is told "not leader"; the command may still commit under the new leader, which is safe because the client retries with the same sequence number and the session table answers from the stored reply. A waiter whose client went away is swept after twice the request timeout.
