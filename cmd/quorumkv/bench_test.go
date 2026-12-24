@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBenchCommandRunsARealCluster(t *testing.T) {
@@ -29,5 +30,14 @@ func TestBenchRejectsBadFlags(t *testing.T) {
 		if err := runBench(args, &bytes.Buffer{}); err == nil {
 			t.Errorf("%v accepted", args)
 		}
+	}
+}
+
+func TestMedian(t *testing.T) {
+	if got := median([]time.Duration{1, 2, 9}); got != 2 {
+		t.Errorf("odd: %v", got)
+	}
+	if got := median([]time.Duration{171, 181}); got != 176 {
+		t.Errorf("even: %v", got)
 	}
 }

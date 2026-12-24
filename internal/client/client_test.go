@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -120,9 +121,10 @@ func TestServerRejectionIsAnError(t *testing.T) {
 // the client notices soon after it becomes ready; it must not sleep through
 // a long back-off first.
 func TestMaxBackoffBoundsTheDelayAfterRecovery(t *testing.T) {
-	readyAt := time.Now().Add(450 * time.Millisecond)
+	var readyAt atomic.Int64
+	readyAt.Store(time.Now().Add(450 * time.Millisecond).UnixNano())
 	addr, _ := fake(t, func(c kv.Command, n int) []wire.Response {
-		if time.Now().Before(readyAt) {
+		if time.Now().UnixNano() < readyAt.Load() {
 			return []wire.Response{{Client: c.Client, Seq: c.Seq, Status: wire.StatusBusy}}
 		}
 		return []wire.Response{{Client: c.Client, Seq: c.Seq, Status: wire.StatusOK}}
@@ -133,12 +135,12 @@ func TestMaxBackoffBoundsTheDelayAfterRecovery(t *testing.T) {
 	if err := c.Put(ctx, "k", nil); err != nil {
 		t.Fatal(err)
 	}
-	if late := time.Since(readyAt); late > 100*time.Millisecond {
+	if late := time.Since(time.Unix(0, readyAt.Load())); late > 100*time.Millisecond {
 		t.Errorf("committed %v after the server was ready; a 10ms back-off cap should be much closer", late)
 	}
 	// With the default, the same wait ends on a doubling schedule (20, 60, 140, 300, 600ms...),
 	// so the command is only retried at 600ms: the cap is what made the difference above.
-	readyAt = time.Now().Add(450 * time.Millisecond)
+	readyAt.Store(time.Now().Add(450 * time.Millisecond).UnixNano())
 	d, _ := New([]string{addr}, Options{})
 	start := time.Now()
 	if err := d.Put(ctx, "k", nil); err != nil {

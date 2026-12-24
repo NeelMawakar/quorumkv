@@ -100,7 +100,7 @@ func runBench(args []string, out io.Writer) error {
 		if len(fo) > 0 {
 			s := append([]time.Duration(nil), fo...)
 			sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
-			fmt.Fprintf(out, "\nmin %s, median %s, max %s\n", ms(s[0]), ms(bench.Percentile(s, 50)), ms(s[len(s)-1]))
+			fmt.Fprintf(out, "\nmin %s, median %s, max %s\n", ms(s[0]), ms(median(s)), ms(s[len(s)-1]))
 		}
 		if err != nil {
 			return err
@@ -160,4 +160,13 @@ func fsType(dir string) string {
 		}
 	}
 	return typ
+}
+
+// median of sorted durations; for an even count, the mean of the middle two.
+func median(s []time.Duration) time.Duration {
+	n := len(s)
+	if n%2 == 1 {
+		return s[n/2]
+	}
+	return (s[n/2-1] + s[n/2]) / 2
 }

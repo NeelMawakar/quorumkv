@@ -78,13 +78,13 @@ go build -o quorumkv ./cmd/quorumkv
 ./quorumkv bench -tick 10ms -clients 1 -duration 1s -failovers 8   # faster elections
 ```
 
-`quorumkv bench` starts real server processes on loopback with real files (the same ones `cluster` starts), drives them with the client library, and prints Markdown: the machine, then a throughput table, then failover times. Flags: `-n`, `-dir` (put the data on the disk you want to measure; the fsync cost is the disk's), `-tick`, `-duration`, `-clients`, `-value-size`, `-failovers` (0 skips), `-base-port`. The code is `internal/bench`; `go test ./internal/bench ./cmd/quorumkv -run Bench` checks the measuring code against fake servers whose behaviour is known (a server that answers after exactly 200 ms must be measured as about 200 ms), but those tests do not produce the numbers below.
+`quorumkv bench` starts real server processes on loopback with real files (the same ones `cluster` starts), drives them with the client library, and prints Markdown: the machine, then a throughput table, then failover times. Flags: `-n`, `-dir` (put the data on the disk you want to measure; the fsync cost is the disk's), `-tick`, `-duration`, `-clients`, `-value-size`, `-failovers` (0 skips), `-base-port`. The code is `internal/bench`; `go test ./internal/bench` and `go test ./cmd/quorumkv -run Bench` check the measuring code against fake servers whose behaviour is known (a server that answers after exactly 200 ms must be measured as about 200 ms), but those tests do not produce the numbers below.
 
 **Throughput and latency.** Each client is one session issuing one `Put` of 128 bytes at a time to its own key, starting the next when the last committed (a closed loop), for 5 s, after one warm-up put per client. Latency is per command, from send to commit, including client retries. Every put goes through the log, so one commit means a majority has fsynced it.
 
 **Failover.** A prober client writes continuously, retrying every 10 ms at most. Each round the benchmark takes the address of the server that last answered (the leader), sends it SIGKILL, waits until the process is gone, and records the time until a command *sent after that* commits (so a reply already on its way from the dying leader cannot count). It then restarts the server and waits 2 s. The figure includes the election and the new leader's first commit; it leaves out the few milliseconds the kill itself takes.
 
-Results, `./quorumkv bench` on 2026-12-24 (Intel Xeon @ 2.10GHz, 4 logical CPUs, linux/amd64, Go 1.27.5, ext4 on a virtual disk in a cloud container, 3 servers and all clients on the same machine, tick 50 ms so elections wait 500 ms to 1 s):
+Results, `./quorumkv bench` on 2026-12-24 (Intel Xeon @ 2.10GHz as reported by /proc/cpuinfo that day, 4 logical CPUs, linux/amd64, Go 1.27.5, ext4 on a virtual disk in a cloud container, 3 servers and all clients on the same machine, tick 50 ms so elections wait 500 ms to 1 s):
 
 | clients | commits/s | p50 | p95 | p99 | max | errors |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -93,14 +93,15 @@ Results, `./quorumkv bench` on 2026-12-24 (Intel Xeon @ 2.10GHz, 4 logical CPUs,
 | 16 | 3670 | 4.06 ms | 6.95 ms | 9.29 ms | 32.99 ms | 0 |
 | 64 | 3130 | 19.74 ms | 26.63 ms | 30.90 ms | 34.75 ms | 0 |
 
-Failover with that tick, 5 rounds: 742, 640, 806, 766, 773 ms (median 766 ms). With `-tick 10ms` (elections wait 100 to 200 ms), 8 rounds: 192, 204, 152, 193, 181, 150, 148, 171 ms (median 171 ms).
+Failover with that tick, 5 rounds: 742, 640, 806, 766, 773 ms (median 766 ms). With `-tick 10ms` (elections wait 100 to 200 ms), 8 rounds: 192, 204, 152, 193, 181, 150, 148, 171 ms (median 176 ms, the mean of the two middle values).
 
 What these show and do not show:
 - Throughput stops growing at about 3,400 to 3,700 commits/s and then falls a little at 64 clients (3,130), where latency is mostly queueing: 64 clients at ~3,100/s is about 20 ms each, as Little's law predicts. I did not profile where the ceiling comes from. The server runs Raft, the log and the state machine in one goroutine and does one fsync per batch (see docs/DECISIONS.md), and the clients share four CPUs with three servers, so both could matter. Nothing here separates the two.
 - The disk is a virtual one whose fsync is fast (single-client p50 is 0.57 ms for a quorum commit). On a physical disk or network volume the latencies will be different, usually higher; run it with `-dir` on the disk you care about.
-- Failover tracks the election timeout: every measurement lies within the range of timeouts plus about 100 ms (148 to 204 ms against 100 to 200 ms; 640 to 806 ms against 500 to 1000 ms). The extra is detecting the dead leader, the vote round trip, and the new leader's first commit. A follower must wait for its own timer, so failover cannot be much below the shortest timeout. Shorter ticks recover faster but risk needless elections on a loaded machine.
+- Failover tracks the election timeout: every measurement lies within the range of timeouts plus about 100 ms (148 to 204 ms against 100 to 200 ms; 640 to 806 ms against 500 to 1000 ms). The extra is detecting the dead leader, the vote round trip, and the new leader's first commit. A follower's timer runs from its last heartbeat, not from the kill, so failover can come in somewhat under the shortest timeout. Shorter ticks recover faster but risk needless elections on a loaded machine.
 - With the client's default back-off (doubling to 300 ms), the first version of this benchmark measured 616 to 1903 ms at tick 50 ms and clustered at multiples of about 320 ms at tick 10 ms: the client was sleeping through recovery. `client.Options.MaxBackoff` now exists for this, and the prober sets it to 10 ms. Applications that need fast recovery can do the same.
 - These are single runs on a shared cloud machine, so differences of 10 to 20 percent between runs are noise. There is no comparison with etcd, Consul or another system: that would need their own setups, and none was run.
+- Failed commands (none occurred) would appear in the errors column but not in the percentiles.
 - Only process crashes (SIGKILL) are measured, one server at a time, in a three-server cluster with no network partitions.
 
 ### Replay viewer
