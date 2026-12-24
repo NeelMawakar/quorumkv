@@ -293,7 +293,10 @@ func TestRandomMembershipChangesUnderFaults(t *testing.T) {
 		}
 	}
 	t.Logf("%d seeds: %d configuration changes appended, %d of them removing the sitting leader", seeds, changes, removedLeaders)
-	if changes < seeds {
+	if changes < seeds && !testing.Short() { // a short run has too few seeds for a rate threshold
+		t.Fatalf("only %d changes over %d seeds: the test is not exercising membership", changes, seeds)
+	}
+	if changes == 0 {
 		t.Fatalf("only %d changes over %d seeds: the test is not exercising membership", changes, seeds)
 	}
 }

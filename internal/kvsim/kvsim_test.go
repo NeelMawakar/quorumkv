@@ -97,6 +97,9 @@ func TestPlantedBugsAreCaught(t *testing.T) {
 			}
 		}
 		t.Logf("bug %-11v: not linearizable in %2d of %d runs; some check failed in %2d", tc.cfg.Bug, linCaught, n, anyCaught)
+		if testing.Short() { // a handful of seeds cannot support a detection-rate threshold
+			continue
+		}
 		if float64(linCaught) < tc.minLin*float64(n) || float64(anyCaught) < tc.minAny*float64(n) || (tc.minAny > 0 && anyCaught == 0) {
 			t.Errorf("bug %v: caught too rarely", tc.cfg.Bug)
 		}
