@@ -1,6 +1,6 @@
 # Roadmap
 
-Work goes in order. Each item ships with tests and documentation. The project is finished when everything under "Version 1" is checked.
+Work goes in order. Each item ships with tests and documentation. Version 1 is complete; Version 2 is the current work.
 
 ## Version 1
 
@@ -17,7 +17,19 @@ Work goes in order. Each item ships with tests and documentation. The project is
 - [x] **Replay viewer.** A browser timeline of any simulated run.
 - [x] **Benchmarks.** Throughput, latency and failover time, with hardware and settings recorded.
 
+## Version 2
+
+Target: January 5. Version 1 is one Raft group with everything in memory. Version 2 grows it into a sharded database with transactions. Every item is checked in the simulator, with planted bugs that the checks must catch.
+
+- [ ] **Fast reads.** Linearizable reads that skip the log, first by confirming leadership (ReadIndex), then with leases. The simulator gains drifting clocks, and must catch a lease that trusts them too much.
+- [ ] **Batching and pipelining.** Group many commands into one disk sync and send without waiting for each reply. Throughput and latency before and after.
+- [ ] **Online membership.** Add and remove servers of a running cluster from the command line. New servers catch up as non-voting learners first.
+- [ ] **Chunked snapshots.** Send large snapshots in pieces and resume after a lost connection or a change of leader.
+- [ ] **Storage engine.** A log-structured merge tree with sorted files, Bloom filters and compaction, so data can outgrow memory. Tested by crashing at every write.
+- [ ] **Sharding.** Many Raft groups in each server, a replicated shard map, and clients that find the right group.
+- [ ] **Moving shards.** Move a shard between groups while clients keep writing, without losing or repeating a command.
+- [ ] **Transactions across shards.** Two-phase commit in which every participant is a Raft group, so a crashed coordinator cannot block forever. Histories are checked for strict serializability.
+
 ## Later
 
-- [ ] Sharding across several Raft groups
-- [ ] Transactions across keys
+- [ ] Encryption and authentication between servers and clients
