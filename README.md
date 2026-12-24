@@ -2,7 +2,7 @@
 
 A distributed key-value database in Go that stays correct while its servers crash, stall and lose contact with each other. It implements the Raft consensus algorithm from scratch, and a simulator that tries to break it.
 
-**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; a replicated key-value state machine (`internal/kv`) applies retried commands exactly once; a linearizability checker (`internal/lin`) validates client histories from random simulations and catches planted bugs; snapshots (log compaction and transfer) work under simulated crashes; the cluster can add or remove one server at a time while it runs (membership), checked in the simulator; servers now talk over TCP and serve clients (`internal/server`, `internal/wire`, `internal/client`); a command-line tool starts local clusters and a test kills real server processes while clients run, then checks what they saw for linearizability; a browser replay viewer draws any simulated run as a timeline (`quorumkv replay`); benchmarks come next. [ROADMAP.md](ROADMAP.md) tracks progress.
+**Status:** early. The consensus core elects leaders (randomized timeouts, pre-vote, heartbeats); a deterministic simulator (`internal/sim`) can already replay faulty runs exactly; leader election with pre-vote and log replication (with Raft's safety properties checked after every simulated step) work under simulated faults; a checksummed write-ahead log (`internal/wal`) recovers from torn writes and from crashes between any two actions; a replicated key-value state machine (`internal/kv`) applies retried commands exactly once; a linearizability checker (`internal/lin`) validates client histories from random simulations and catches planted bugs; snapshots (log compaction and transfer) work under simulated crashes; the cluster can add or remove one server at a time while it runs (membership), checked in the simulator; servers now talk over TCP and serve clients (`internal/server`, `internal/wire`, `internal/client`); a command-line tool starts local clusters and a test kills real server processes while clients run, then checks what they saw for linearizability; a browser replay viewer draws any simulated run as a timeline (`quorumkv replay`); `quorumkv bench` measures throughput, latency and failover time of a real local cluster. Version 1 of the roadmap is complete. [ROADMAP.md](ROADMAP.md) tracks progress.
 
 ## The problem
 
@@ -69,6 +69,39 @@ S=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003
 `quorumkv server -id 1 -peers 1=host:port,2=host:port,3=host:port -data DIR` runs one server by hand. `get`, `delete` and `cas` exit with status 3 when the answer is "no such key" or "not swapped", and 1 on errors such as a timeout. Commands to a cluster with no leader retry until `-timeout` (10 s).
 
 `go test ./cmd/quorumkv` builds the binary and runs real processes: a command-line session with a server killed and restarted, and `TestKillingServersKeepsHistoryLinearizable`, which runs 4 clients doing get, put, delete and compare-and-swap on 3 keys for 12 seconds while a supervisor SIGKILLs and restarts one random server at a time (a majority always stays up), then feeds the recorded history to the same checker as the simulator (`lin.Check` with `kvsim.Model`). The test prints the number of kills and operations. One run (`go test -race -count=1 -v ./cmd/quorumkv`, 4-core Intel Xeon @ 2.30GHz, Go 1.27.5, 2026-12-23) had 11 kills, 27360 completed operations, 0 unresolved, linearizable. The test is skipped with `-short`. It shows that this scenario passed, not that the server is correct under every fault: it only kills processes, it never partitions the network or corrupts the disk (the simulator does that).
+
+### Benchmarks
+
+```
+go build -o quorumkv ./cmd/quorumkv
+./quorumkv bench                                  # about 45 s: 3 server processes, then 5 leader kills
+./quorumkv bench -tick 10ms -clients 1 -duration 1s -failovers 8   # faster elections
+```
+
+`quorumkv bench` starts real server processes on loopback with real files (the same ones `cluster` starts), drives them with the client library, and prints Markdown: the machine, then a throughput table, then failover times. Flags: `-n`, `-dir` (put the data on the disk you want to measure; the fsync cost is the disk's), `-tick`, `-duration`, `-clients`, `-value-size`, `-failovers` (0 skips), `-base-port`. The code is `internal/bench`; `go test ./internal/bench ./cmd/quorumkv -run Bench` checks the measuring code against fake servers whose behaviour is known (a server that answers after exactly 200 ms must be measured as about 200 ms), but those tests do not produce the numbers below.
+
+**Throughput and latency.** Each client is one session issuing one `Put` of 128 bytes at a time to its own key, starting the next when the last committed (a closed loop), for 5 s, after one warm-up put per client. Latency is per command, from send to commit, including client retries. Every put goes through the log, so one commit means a majority has fsynced it.
+
+**Failover.** A prober client writes continuously, retrying every 10 ms at most. Each round the benchmark takes the address of the server that last answered (the leader), sends it SIGKILL, waits until the process is gone, and records the time until a command *sent after that* commits (so a reply already on its way from the dying leader cannot count). It then restarts the server and waits 2 s. The figure includes the election and the new leader's first commit; it leaves out the few milliseconds the kill itself takes.
+
+Results, `./quorumkv bench` on 2026-12-24 (Intel Xeon @ 2.10GHz, 4 logical CPUs, linux/amd64, Go 1.27.5, ext4 on a virtual disk in a cloud container, 3 servers and all clients on the same machine, tick 50 ms so elections wait 500 ms to 1 s):
+
+| clients | commits/s | p50 | p95 | p99 | max | errors |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1581 | 0.57 ms | 1.01 ms | 1.85 ms | 5.71 ms | 0 |
+| 4 | 3391 | 1.06 ms | 2.09 ms | 3.27 ms | 31.61 ms | 0 |
+| 16 | 3670 | 4.06 ms | 6.95 ms | 9.29 ms | 32.99 ms | 0 |
+| 64 | 3130 | 19.74 ms | 26.63 ms | 30.90 ms | 34.75 ms | 0 |
+
+Failover with that tick, 5 rounds: 742, 640, 806, 766, 773 ms (median 766 ms). With `-tick 10ms` (elections wait 100 to 200 ms), 8 rounds: 192, 204, 152, 193, 181, 150, 148, 171 ms (median 171 ms).
+
+What these show and do not show:
+- Throughput stops growing at about 3,400 to 3,700 commits/s and then falls a little at 64 clients (3,130), where latency is mostly queueing: 64 clients at ~3,100/s is about 20 ms each, as Little's law predicts. I did not profile where the ceiling comes from. The server runs Raft, the log and the state machine in one goroutine and does one fsync per batch (see docs/DECISIONS.md), and the clients share four CPUs with three servers, so both could matter. Nothing here separates the two.
+- The disk is a virtual one whose fsync is fast (single-client p50 is 0.57 ms for a quorum commit). On a physical disk or network volume the latencies will be different, usually higher; run it with `-dir` on the disk you care about.
+- Failover tracks the election timeout: every measurement lies within the range of timeouts plus about 100 ms (148 to 204 ms against 100 to 200 ms; 640 to 806 ms against 500 to 1000 ms). The extra is detecting the dead leader, the vote round trip, and the new leader's first commit. A follower must wait for its own timer, so failover cannot be much below the shortest timeout. Shorter ticks recover faster but risk needless elections on a loaded machine.
+- With the client's default back-off (doubling to 300 ms), the first version of this benchmark measured 616 to 1903 ms at tick 50 ms and clustered at multiples of about 320 ms at tick 10 ms: the client was sleeping through recovery. `client.Options.MaxBackoff` now exists for this, and the prober sets it to 10 ms. Applications that need fast recovery can do the same.
+- These are single runs on a shared cloud machine, so differences of 10 to 20 percent between runs are noise. There is no comparison with etcd, Consul or another system: that would need their own setups, and none was run.
+- Only process crashes (SIGKILL) are measured, one server at a time, in a three-server cluster with no network partitions.
 
 ### Replay viewer
 
