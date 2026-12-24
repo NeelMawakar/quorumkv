@@ -106,3 +106,15 @@ The first plan said "a small TypeScript viewer". A TypeScript viewer needs a com
 
 The simulator already had a text trace, but parsing text to draw a picture would break whenever a message changes, and the trace lacks what a viewer needs (when a message will arrive, each server's role and term). So `sim.Timeline` is a second, structured record, off by default. It must not disturb replay: it never uses the random generator and never feeds the trace, and two tests compare digests with and without it. State is stored as frames written only when something changed, not one per event, which keeps files small and lets the page find the state at any time by binary search. Messages are one `send` event carrying the arrival time, so the page can draw a line without pairing sends with deliveries. Trade-off: events and frames hold plain numbers, not log contents, so the viewer cannot show what an entry says.
 
+
+## Benchmarks: measure from the client, with real processes
+`quorumkv bench` starts the same server processes as `cluster` and measures through `internal/client`, so the numbers include everything a user pays for: sockets, framing, fsync, redirects. The simulator cannot say anything about speed (its clock is virtual). Trade-off: results depend on the machine and are noisy, so every figure in the README carries command, hardware and date, and the tests check the measuring code against fake servers with known delays rather than checking any figure.
+
+## Benchmarks: failover is the time to a commit sent after the kill returned
+The prober finds the leader from the address that last answered it (`Client.Leader`), kills that process, waits for it to be gone, and then times the first commit of a command *sent after* that moment. Without the "sent after" rule a reply already in the dead leader's socket buffer could be counted as recovery. The figure leaves out the few milliseconds the kill takes and is not a server-side measure of when a leader was elected; it is what a client experiences.
+
+## Benchmarks: the client's back-off must not hide the result
+The first run measured failover that clustered at multiples of about 320 ms, which is the client's doubling pause (20, 40, 80, 160, 300 ms) and not the election. The prober now caps its pause at 10 ms through the new `Options.MaxBackoff` (default unchanged, 300 ms: many clients retrying fast against a cluster with no leader is worse than slow retry for ordinary callers). Lesson recorded because it is the kind of error that makes a benchmark look like a finding.
+
+## Tests: detection-rate thresholds apply only to full runs
+`go test -short` uses a quarter of the seeds, which is too few to support "the bug is caught in at least X% of runs" or "at least one membership change per seed". Those checks now apply only to full runs (which CI does); short runs still run every safety check on every step.

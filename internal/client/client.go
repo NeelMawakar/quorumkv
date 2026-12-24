@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/neelmawakar/quorumkv/internal/kv"
@@ -31,6 +32,11 @@ type Options struct {
 	AttemptTimeout time.Duration
 	// DialTimeout bounds connecting. Default 1s.
 	DialTimeout time.Duration
+	// MaxBackoff caps the pause between attempts while no server will take
+	// the command. The pause starts at 20ms and doubles. Default 300ms.
+	// Retrying less often than the cluster recovers makes recovery look slower
+	// than it is, which matters when measuring failover.
+	MaxBackoff time.Duration
 }
 
 // Client is one client session.
@@ -42,6 +48,8 @@ type Client struct {
 	next  int // index into addrs to try first
 	conns map[string]net.Conn
 	opt   Options
+
+	leader atomic.Value // string: the server that last answered a command
 }
 
 // New returns a client for the servers at addrs.
@@ -61,10 +69,20 @@ func New(addrs []string, opt Options) (*Client, error) {
 	if opt.AttemptTimeout == 0 {
 		opt.AttemptTimeout = 3 * time.Second
 	}
+	if opt.MaxBackoff == 0 {
+		opt.MaxBackoff = 300 * time.Millisecond
+	}
 	if opt.DialTimeout == 0 {
 		opt.DialTimeout = time.Second
 	}
 	return &Client{id: opt.ID, addrs: append([]string(nil), addrs...), conns: map[string]net.Conn{}, opt: opt}, nil
+}
+
+// Leader is the address of the server that last committed a command for this
+// client, or "" before the first success. Safe to call while Do is running.
+func (c *Client) Leader() string {
+	l, _ := c.leader.Load().(string)
+	return l
 }
 
 // ID is the session identity.
@@ -116,7 +134,7 @@ func (c *Client) Do(ctx context.Context, cmd kv.Command) (kv.Result, error) {
 	c.seq++
 	cmd.Client, cmd.Seq = c.id, c.seq
 	payload := wire.EncodeRequest(cmd)
-	backoff := 20 * time.Millisecond
+	backoff := min(20*time.Millisecond, c.opt.MaxBackoff)
 	var last error
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -135,6 +153,7 @@ func (c *Client) Do(ctx context.Context, cmd kv.Command) (kv.Result, error) {
 			if resp.Result.Invalid || resp.Result.Stale {
 				return resp.Result, fmt.Errorf("client: server rejected the command (invalid=%v stale=%v)", resp.Result.Invalid, resp.Result.Stale)
 			}
+			c.leader.Store(addr)
 			return resp.Result, nil
 		case resp.Status == wire.StatusNotLeader:
 			last = fmt.Errorf("%s is not the leader", addr)
@@ -147,9 +166,7 @@ func (c *Client) Do(ctx context.Context, cmd kv.Command) (kv.Result, error) {
 		case <-ctx.Done():
 		case <-time.After(backoff):
 		}
-		if backoff < 300*time.Millisecond {
-			backoff *= 2
-		}
+		backoff = min(backoff*2, c.opt.MaxBackoff)
 	}
 }
 

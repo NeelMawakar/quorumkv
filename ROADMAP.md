@@ -15,7 +15,7 @@ Work goes in order. Each item ships with tests and documentation. The project is
 - [x] **Membership.** Adding or removing servers safely, one at a time, with the configuration carried by the log and by snapshots.
 - [x] **Real cluster.** Network transport, a command-line client, and a local cluster whose servers can be killed while it runs.
 - [x] **Replay viewer.** A browser timeline of any simulated run.
-- [ ] **Benchmarks.** Throughput, latency and failover time, with hardware and settings recorded.
+- [x] **Benchmarks.** Throughput, latency and failover time, with hardware and settings recorded.
 
 ## Later
 
