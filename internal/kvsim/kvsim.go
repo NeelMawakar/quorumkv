@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 
 	"github.com/neelmawakar/quorumkv/internal/kv"
 	"github.com/neelmawakar/quorumkv/internal/lin"
@@ -37,10 +38,14 @@ const (
 	// so after it is restored (a restart, or a snapshot sent by the leader)
 	// the server runs retried commands a second time.
 	SnapshotNoSessions
+	// UnconfirmedReads: with ReadIndex reads, a server that believes it leads
+	// answers a Get from its own state at once, skipping the round of
+	// heartbeats that proves nobody newer has taken over.
+	UnconfirmedReads
 )
 
 func (b Bug) String() string {
-	return [...]string{"none", "no-sessions", "local-reads", "early-ack", "no-sync", "snapshot-no-sessions"}[b]
+	return [...]string{"none", "no-sessions", "local-reads", "early-ack", "no-sync", "snapshot-no-sessions", "unconfirmed-reads"}[b]
 }
 
 // Config describes one run. Zero fields take the default shown.
@@ -57,7 +62,9 @@ type Config struct {
 	// SnapshotEvery: each server snapshots its state machine and compacts its
 	// log after this many applied entries (0: never).
 	SnapshotEvery int
-	Bug           Bug
+	// ReadIndexReads sends Gets through raft.ReadIndex instead of the log.
+	ReadIndexReads bool
+	Bug            Bug
 	// Record keeps a structured timeline of the run (Outcome.Timeline) for the
 	// replay viewer. It does not change the run: TraceDigest stays the same.
 	Record bool
@@ -96,6 +103,18 @@ type runner struct {
 	byIndex  map[raft.Index]kv.Applied
 	out      Outcome
 	stamp    int64
+	reads    map[uint64]readReq // outstanding ReadIndex requests by token
+	nextRead uint64
+}
+
+// readReq is a Get waiting for its server's confirmation or state machine.
+type readReq struct {
+	c       *client
+	seq     uint64
+	server  raft.ID
+	machine *kv.Machine // the machine that must answer; a restart replaces it
+	index   raft.Index
+	ready   bool
 }
 
 func (r *runner) tick() int64 { r.stamp++; return r.stamp }
@@ -159,7 +178,7 @@ func Run(cfg Config) Outcome {
 		panic(err)
 	}
 	r := &runner{cfg: cfg, w: w, safety: &sim.Safety{}, machines: map[raft.ID]*kv.Machine{}, fed: map[raft.ID]int{}, snapAt: map[raft.ID]raft.Index{},
-		replies: map[cmdKey]kv.Result{}, byIndex: map[raft.Index]kv.Applied{}}
+		reads: map[uint64]readReq{}, replies: map[cmdKey]kv.Result{}, byIndex: map[raft.Index]kv.Applied{}}
 	r.safety.Attach(w)
 	rng := rand.New(rand.NewPCG(cfg.Seed, 0x5eed))
 	r.pump() // every server's first Start delivery creates its machine
@@ -191,6 +210,7 @@ func Run(cfg Config) Outcome {
 		}
 		w.RunUntil(w.Now() + 1)
 		r.pump()
+		r.serveReads()
 	}
 	w.Heal()
 	for _, id := range ids {
@@ -278,6 +298,21 @@ func (r *runner) drive(c *client, rng *rand.Rand) {
 		}
 		v, found := r.machines[id].Read(c.cur.Key)
 		r.finish(c, kv.Result{Found: found, Value: v})
+	case r.cfg.ReadIndexReads && c.cur.Op == kv.Get:
+		ls := r.leaders()
+		if len(ls) == 0 {
+			return
+		}
+		l := ls[rng.IntN(len(ls))]
+		c.sent, c.sentAt = true, r.w.Now()
+		if r.cfg.Bug == UnconfirmedReads {
+			v, found := r.machines[l].Read(c.cur.Key)
+			r.finish(c, kv.Result{Found: found, Value: v})
+			return
+		}
+		r.nextRead++
+		r.reads[r.nextRead] = readReq{c: c, seq: c.seq, server: l, machine: r.machines[l]}
+		r.w.Do(l, raft.ReadIndex{ID: r.nextRead})
 	default:
 		ls := r.leaders()
 		if len(ls) == 0 {
@@ -375,6 +410,43 @@ func (r *runner) pump() {
 	}
 }
 
+// serveReads handles ReadIndex answers: a failure lets the client retry, a
+// confirmation is answered from the server's own state machine as soon as it
+// has applied through the noted index. A machine that was replaced by a
+// restart, or a client that has moved on, voids the request.
+func (r *runner) serveReads() {
+	for _, a := range r.w.TakeReads() {
+		q, ok := r.reads[a.ID]
+		if !ok {
+			continue
+		}
+		if a.Failed {
+			delete(r.reads, a.ID)
+			q.c.sent = false // retry without waiting for the timer
+			continue
+		}
+		q.index, q.ready = a.Index, true
+		r.reads[a.ID] = q
+	}
+	toks := make([]uint64, 0, len(r.reads))
+	for tok := range r.reads {
+		toks = append(toks, tok)
+	}
+	slices.Sort(toks) // map order is random; replays must be exact
+	for _, tok := range toks {
+		q := r.reads[tok]
+		if !q.c.pending || q.c.seq != q.seq || r.machines[q.server] != q.machine {
+			delete(r.reads, tok)
+			continue
+		}
+		if q.ready && q.machine.AppliedIndex() >= q.index {
+			delete(r.reads, tok)
+			v, found := q.machine.Read(q.c.cur.Key)
+			r.finish(q.c, kv.Result{Found: found, Value: v})
+		}
+	}
+}
+
 func (r *runner) record(applied []kv.Applied) {
 	for _, a := range applied {
 		if prev, ok := r.byIndex[a.Index]; ok {
@@ -439,10 +511,10 @@ var Model = lin.Model{
 
 // ParseBug turns a name printed by Bug.String back into the bug.
 func ParseBug(name string) (Bug, error) {
-	for b := Bug(0); b <= SnapshotNoSessions; b++ {
+	for b := Bug(0); b <= UnconfirmedReads; b++ {
 		if b.String() == name {
 			return b, nil
 		}
 	}
-	return 0, fmt.Errorf("unknown bug %q (want none, no-sessions, local-reads, early-ack, no-sync or snapshot-no-sessions)", name)
+	return 0, fmt.Errorf("unknown bug %q (want none, no-sessions, local-reads, early-ack, no-sync or snapshot-no-sessions or unconfirmed-reads)", name)
 }

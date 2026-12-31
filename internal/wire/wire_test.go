@@ -23,7 +23,7 @@ func sampleMessages() []raft.Message {
 				{Term: 7, Index: 7, Data: []byte("hello")},    // command
 				{Term: 7, Index: 8, Conf: []raft.ID{1, 2, 3}}, // membership change
 			}},
-		{Kind: raft.MsgAppendReply, From: 3, To: 1, Term: 7, Granted: false, MatchIndex: 2, Hint: 3},
+		{Kind: raft.MsgAppendReply, From: 3, To: 1, Term: 7, Granted: false, MatchIndex: 2, Hint: 3, Seq: 41},
 		{Kind: raft.MsgInstallSnapshot, From: 1, To: 4, Term: 7,
 			Snapshot: raft.Snapshot{Index: 100, Term: 6, Data: []byte("state"), Conf: []raft.ID{1, 2, 3, 4}}},
 	}
@@ -69,7 +69,7 @@ func TestMessageRejectsBadKindFlagAndHugeCounts(t *testing.T) {
 	}
 	// An entry count of four billion in a tiny message must fail without allocating for it.
 	bad = append([]byte{}, b...)
-	off := 1 + 8*8 + 1 + 8 + 8
+	off := 1 + 8*8 + 1 + 8 + 8 + 8 // ... Hint, then Seq
 	binary.BigEndian.PutUint32(bad[off:], 0xffffffff)
 	if _, err := DecodeMessage(bad); err == nil {
 		t.Error("absurd entry count accepted")

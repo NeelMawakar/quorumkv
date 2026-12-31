@@ -40,7 +40,7 @@ func runReplay(args []string, stdout io.Writer) error {
 	ops := fs.Int("ops", 12, "operations per client")
 	faults := fs.Bool("faults", true, "crashes, restarts, partitions and message loss")
 	snap := fs.Int("snapshot-every", 0, "snapshot after this many applied entries (0: never)")
-	bugName := fs.String("bug", "none", "plant a bug to watch it get caught: no-sessions, local-reads, early-ack, no-sync, snapshot-no-sessions")
+	bugName := fs.String("bug", "none", "plant a bug to watch it get caught: no-sessions, local-reads, early-ack, no-sync, snapshot-no-sessions, unconfirmed-reads")
 	out := fs.String("out", "replay.html", "output file (- for standard output)")
 	if err := fs.Parse(args); err != nil {
 		return err

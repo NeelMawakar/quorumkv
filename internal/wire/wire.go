@@ -88,6 +88,7 @@ func EncodeMessage(m raft.Message) []byte {
 	}
 	b = u64(b, uint64(m.MatchIndex))
 	b = u64(b, uint64(m.Hint))
+	b = u64(b, m.Seq)
 	b = binary.BigEndian.AppendUint32(b, uint32(len(m.Entries)))
 	for _, e := range m.Entries {
 		b = u64(b, uint64(e.Term))
@@ -124,6 +125,7 @@ func DecodeMessage(b []byte) (raft.Message, error) {
 	}
 	m.MatchIndex = raft.Index(r.u64())
 	m.Hint = raft.Index(r.u64())
+	m.Seq = r.u64()
 	n := r.u32()
 	// Every entry takes at least 18 bytes, so a count the remaining bytes
 	// cannot hold is rejected before allocating for it.
