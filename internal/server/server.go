@@ -59,6 +59,9 @@ type Config struct {
 	// RequestTimeout is how long a client waits for its command to commit
 	// before being told to retry. Default 5s.
 	RequestTimeout time.Duration
+	// LogReads sends every Get through the log like a write. By default a Get
+	// uses ReadIndex: it skips the log and costs one round of heartbeats.
+	LogReads bool
 	// Logf receives one-line diagnostics; nil discards them.
 	Logf func(format string, args ...any)
 }
@@ -100,6 +103,8 @@ type Server struct {
 
 	// Owned by loop.
 	waiters   map[cmdKey][]*waiter
+	reads     map[uint64]*readWaiter // ReadIndex Gets in flight, by the ID given to the core
+	nextRead  uint64
 	snapAt    raft.Index
 	snapshots int
 	dirty     bool // log writes since the last fsync
@@ -110,6 +115,12 @@ type cmdKey struct{ client, seq uint64 }
 
 type waiter struct {
 	reply    chan wire.Response
+	deadline time.Time
+}
+
+type readWaiter struct {
+	reply    chan wire.Response
+	cmd      kv.Command
 	deadline time.Time
 }
 
@@ -154,7 +165,7 @@ func Start(cfg Config) (*Server, error) {
 	s := &Server{cfg: cfg, lock: lock, path: filepath.Join(cfg.Dir, "wal.log"),
 		events: make(chan event, 1024), stop: make(chan struct{}),
 		peers: map[raft.ID]*peer{}, conns: map[net.Conn]struct{}{},
-		waiters: map[cmdKey][]*waiter{}, m: kv.New()}
+		waiters: map[cmdKey][]*waiter{}, reads: map[uint64]*readWaiter{}, m: kv.New()}
 	fail := func(err error) (*Server, error) {
 		if s.log != nil {
 			s.log.Close()
@@ -314,6 +325,12 @@ func (s *Server) propose(r *request) {
 		r.reply <- wire.Response{Client: r.cmd.Client, Seq: r.cmd.Seq, Status: wire.StatusNotLeader, Leader: s.leaderAddr()}
 		return
 	}
+	if r.cmd.Op == kv.Get && !s.cfg.LogReads {
+		s.nextRead++
+		s.reads[s.nextRead] = &readWaiter{reply: r.reply, cmd: r.cmd, deadline: time.Now().Add(2 * s.cfg.RequestTimeout)}
+		s.process(s.node.Step(raft.ReadIndex{ID: s.nextRead}))
+		return
+	}
 	k := cmdKey{r.cmd.Client, r.cmd.Seq}
 	s.waiters[k] = append(s.waiters[k], &waiter{reply: r.reply, deadline: time.Now().Add(2 * s.cfg.RequestTimeout)})
 	s.process(s.node.Step(raft.Propose{Data: r.cmd.Encode()}))
@@ -333,6 +350,11 @@ func (s *Server) failAll(st wire.Status) {
 
 func (s *Server) sweepWaiters() {
 	now := time.Now()
+	for id, w := range s.reads {
+		if !now.Before(w.deadline) {
+			delete(s.reads, id) // the client has already been told to retry
+		}
+	}
 	for k, ws := range s.waiters {
 		keep := ws[:0]
 		for _, w := range ws {
@@ -379,6 +401,13 @@ func (s *Server) process(actions []raft.Action) {
 			}
 			s.apply(a.Entries)
 			s.maybeSnapshot()
+		case raft.ReadReady:
+			s.answerRead(a)
+		case raft.ReadFailed:
+			if w := s.reads[a.ID]; w != nil {
+				delete(s.reads, a.ID)
+				w.reply <- wire.Response{Client: w.cmd.Client, Seq: w.cmd.Seq, Status: wire.StatusNotLeader, Leader: s.leaderAddr()}
+			}
 		case raft.RestoreSnapshot:
 			if !s.sync() {
 				return
@@ -391,6 +420,24 @@ func (s *Server) process(actions []raft.Action) {
 		}
 	}
 	s.sync()
+}
+
+// answerRead replies to a Get the core has confirmed. The Committed actions
+// that bring the state machine to a.Index come before this one, so it is
+// current; if not, that is a bug, and the client is told to retry rather than
+// given a possibly stale value.
+func (s *Server) answerRead(a raft.ReadReady) {
+	w := s.reads[a.ID]
+	if w == nil {
+		return // already timed out
+	}
+	delete(s.reads, a.ID)
+	resp := wire.Response{Client: w.cmd.Client, Seq: w.cmd.Seq, Status: wire.StatusBusy}
+	if s.m.AppliedIndex() >= a.Index {
+		v, found := s.m.Read(w.cmd.Key)
+		resp.Status, resp.Result = wire.StatusOK, kv.Result{Found: found, Value: v}
+	}
+	w.reply <- resp
 }
 
 func (s *Server) sync() bool {

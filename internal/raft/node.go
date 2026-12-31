@@ -56,6 +56,12 @@ type Node struct {
 	// snapWait counts ticks before a snapshot may be sent to a peer again,
 	// so a slow follower is not flooded while the last copy is in flight.
 	snapWait map[ID]int
+	// Read confirmation. round counts the broadcasts this leader has sent;
+	// acked[p] is the highest round peer p has answered in this term; reads
+	// are waiting ReadIndex requests, oldest first.
+	round uint64
+	acked map[ID]uint64
+	reads []pendingRead
 
 	electionElapsed  int
 	electionTimeout  int
@@ -69,6 +75,15 @@ type Node struct {
 	members   []ID
 	confIndex Index
 	termStart Index
+}
+
+// pendingRead is a ReadIndex request. Until the leader has committed an entry
+// of its own term it cannot know the true commit index, so index stays 0
+// (unset). Once set, the read waits for a quorum to answer round or later.
+type pendingRead struct {
+	id    uint64
+	index Index
+	round uint64
 }
 
 // New creates a follower with an empty log, resuming from cfg.Durable.
@@ -283,6 +298,8 @@ func (n *Node) Step(ev Event) []Action {
 		return n.compact(e)
 	case ChangeConfig:
 		return n.changeConfig(e.Peers)
+	case ReadIndex:
+		return n.readIndex(e.ID)
 	}
 	panic(fmt.Sprintf("raft: unknown event %T", ev))
 }
@@ -382,6 +399,7 @@ func (n *Node) becomeLeader() []Action {
 	n.role, n.leader, n.votes = Leader, n.cfg.ID, nil
 	n.heartbeatElapsed = 0
 	n.nextIndex, n.matchIndex, n.snapWait = map[ID]Index{}, map[ID]Index{}, map[ID]int{}
+	n.round, n.acked, n.reads = 0, map[ID]uint64{}, nil
 	for _, p := range n.members {
 		n.nextIndex[p] = n.log.LastIndex() + 1
 	}
@@ -430,16 +448,100 @@ func (n *Node) advanceCommit() []Action {
 		// ourselves toward any majority (thesis, section 4.2.2).
 		n.role, n.leader = Follower, 0
 		n.resetElectionTimer()
+		out := n.failReads()
+		return append(out, n.deliver()...)
 	}
-	if n.applied >= n.commitIndex {
-		return nil
+	return n.deliver()
+}
+
+// deliver hands newly committed entries to the state machine and then lets the
+// reads that were waiting for the commit index or for an answer go on.
+func (n *Node) deliver() []Action {
+	var out []Action
+	if n.applied < n.commitIndex {
+		es := n.log.Entries(n.applied+1, n.commitIndex, int(n.commitIndex-n.applied))
+		n.applied = n.commitIndex
+		out = []Action{Committed{Entries: es}}
 	}
-	es := n.log.Entries(n.applied+1, n.commitIndex, int(n.commitIndex-n.applied))
-	n.applied = n.commitIndex
-	return []Action{Committed{Entries: es}}
+	if n.role == Leader {
+		out = append(out, n.serviceReads()...) // after Committed: a ReadReady may rely on those entries
+	}
+	return out
+}
+
+// readIndex starts a ReadIndex read (thesis, section 6.4). It is safe because
+// the leader notes its commit index, which is at least as large as any write
+// acknowledged before the request, and then proves that no newer leader
+// existed after the request by hearing from a majority in a round it began
+// afterwards. The state machine then only has to reach the noted index.
+func (n *Node) readIndex(id uint64) []Action {
+	if n.role != Leader {
+		return []Action{ReadFailed{ID: id}}
+	}
+	n.reads = append(n.reads, pendingRead{id: id})
+	return n.serviceReads()
+}
+
+// serviceReads moves waiting reads forward. A read is stamped with the commit
+// index once this leader has committed an entry of its own term: before that
+// the commit index may lag behind writes a predecessor already acknowledged
+// (the same reason a leader appends a no-op). Stamping needs a fresh round of
+// messages, which also serves every read stamped at that moment. A read is
+// released once a majority, counting this server, has answered its round.
+func (n *Node) serviceReads() []Action {
+	var out []Action
+	stamped := false
+	if n.commitIndex >= n.termStart {
+		for i := range n.reads {
+			if n.reads[i].index == 0 {
+				n.reads[i].index, n.reads[i].round, stamped = n.commitIndex, n.round+1, true
+			}
+		}
+	}
+	if stamped {
+		out = n.replicateAll() // begins round n.round, which every newly stamped read waits for
+	}
+	n.reads = n.releaseReads(&out)
+	return out
+}
+
+func (n *Node) releaseReads(out *[]Action) []pendingRead {
+	keep := n.reads[:0]
+	for _, r := range n.reads {
+		if r.index != 0 && n.confirmed(r.round) {
+			*out = append(*out, ReadReady{ID: r.id, Index: r.index})
+		} else {
+			keep = append(keep, r)
+		}
+	}
+	return keep
+}
+
+// confirmed reports whether a majority of the configuration has answered round
+// or a later one. This server always counts for itself.
+func (n *Node) confirmed(round uint64) bool {
+	c := 0
+	for _, p := range n.members {
+		if p == n.cfg.ID || n.acked[p] >= round {
+			c++
+		}
+	}
+	return c >= n.quorum()
+}
+
+// failReads answers every waiting read with ReadFailed; it is called when the
+// node stops being the leader.
+func (n *Node) failReads() []Action {
+	var out []Action
+	for _, r := range n.reads {
+		out = append(out, ReadFailed{ID: r.id})
+	}
+	n.reads = nil
+	return out
 }
 
 func (n *Node) replicateAll() []Action {
+	n.round++ // every broadcast is a new round, so an answer says which one it saw
 	var out []Action
 	for _, p := range n.members {
 		if p != n.cfg.ID {
@@ -459,14 +561,14 @@ func (n *Node) replicateTo(p ID) Action {
 		// between, a heartbeat anchored at the snapshot keeps its timer quiet.
 		if n.snapWait[p] == 0 {
 			n.snapWait[p] = n.cfg.ElectionTimeout
-			return Send{Message{Kind: MsgInstallSnapshot, From: n.cfg.ID, To: p, Term: n.term, Snapshot: n.snap}}
+			return Send{Message{Kind: MsgInstallSnapshot, From: n.cfg.ID, To: p, Term: n.term, Seq: n.round, Snapshot: n.snap}}
 		}
 		next = n.log.Offset() + 1
 		return Send{Message{Kind: MsgAppend, From: n.cfg.ID, To: p, Term: n.term,
-			PrevLogIndex: next - 1, PrevLogTerm: n.log.offsetTerm, LeaderCommit: min(n.commitIndex, n.log.Offset())}}
+			Seq: n.round, PrevLogIndex: next - 1, PrevLogTerm: n.log.offsetTerm, LeaderCommit: min(n.commitIndex, n.log.Offset())}}
 	}
 	prevTerm, _ := n.log.Term(next - 1)
-	return Send{Message{Kind: MsgAppend, From: n.cfg.ID, To: p, Term: n.term,
+	return Send{Message{Kind: MsgAppend, From: n.cfg.ID, To: p, Term: n.term, Seq: n.round,
 		PrevLogIndex: next - 1, PrevLogTerm: prevTerm,
 		Entries:      n.log.Entries(next, n.log.LastIndex(), n.cfg.MaxBatch),
 		LeaderCommit: n.commitIndex}}
@@ -518,9 +620,10 @@ func (n *Node) recv(m Message) []Action {
 // becomeFollower adopts a newer term and forgets the vote (paper figure 2,
 // "all servers"). The new durable state is returned as an action.
 func (n *Node) becomeFollower(t Term) []Action {
+	out := n.failReads()
 	n.role, n.term, n.votedFor, n.leader, n.votes = Follower, t, 0, 0, nil
 	n.resetElectionTimer()
-	return []Action{PersistState{Term: n.term, VotedFor: 0}}
+	return append(out, PersistState{Term: n.term, VotedFor: 0})
 }
 
 func (n *Node) handleVote(m Message) []Action {
@@ -575,7 +678,7 @@ func (n *Node) handleVoteReply(m Message) []Action {
 
 // handleAppend is the follower side of log replication (paper figure 2).
 func (n *Node) handleAppend(m Message) []Action {
-	reply := Message{Kind: MsgAppendReply, From: n.cfg.ID, To: m.From, Term: n.term, PrevLogIndex: m.PrevLogIndex}
+	reply := Message{Kind: MsgAppendReply, From: n.cfg.ID, To: m.From, Term: n.term, PrevLogIndex: m.PrevLogIndex, Seq: m.Seq}
 	if m.Term < n.term {
 		return []Action{Send{reply}} // stale leader: our higher term tells it to step down
 	}
@@ -641,13 +744,22 @@ func (n *Node) handleAppendReply(m Message) []Action {
 		return nil
 	}
 	p := m.From
+	// Any reply in our term, accepting or rejecting, shows p still follows us
+	// and so that no newer leader had reached p when it sent the reply.
+	acked := m.Seq > n.acked[p] && m.Seq <= n.round
+	if acked {
+		n.acked[p] = m.Seq
+	}
 	if m.Granted {
 		if m.MatchIndex <= n.matchIndex[p] {
+			if acked {
+				return n.serviceReads() // a plain heartbeat answer still confirms leadership
+			}
 			return nil // duplicate or stale acknowledgement: nothing learned
 		}
 		n.matchIndex[p] = m.MatchIndex
 		n.nextIndex[p] = max(n.nextIndex[p], m.MatchIndex+1)
-		out := n.advanceCommit()
+		out := n.advanceCommit()                                     // also lets waiting reads go on
 		if n.role == Leader && n.nextIndex[p] <= n.log.LastIndex() { // we may have stepped down in advanceCommit
 			out = append(out, n.replicateTo(p)) // more to send: keep the pipe moving
 		}
@@ -657,11 +769,22 @@ func (n *Node) handleAppendReply(m Message) []Action {
 	// waiting on: a duplicate or delayed one would otherwise push nextIndex
 	// back again and multiply retransmissions.
 	if m.PrevLogIndex != n.nextIndex[p]-1 {
+		if acked {
+			return n.serviceReads()
+		}
 		return nil
 	}
 	next := min(n.nextIndex[p]-1, m.Hint)
 	n.nextIndex[p] = max(next, n.matchIndex[p]+1, 1)
-	return []Action{n.replicateTo(p)}
+	return append(n.serviceReadsIf(acked), n.replicateTo(p))
+}
+
+// serviceReadsIf is serviceReads when a new answer arrived, else nothing.
+func (n *Node) serviceReadsIf(acked bool) []Action {
+	if acked {
+		return n.serviceReads()
+	}
+	return nil
 }
 
 // handleInstallSnapshot is the follower side of snapshot transfer (paper
@@ -672,7 +795,7 @@ func (n *Node) handleAppendReply(m Message) []Action {
 // the snapshot's last entry, since then log matching says they agree with the
 // leader's.
 func (n *Node) handleInstallSnapshot(m Message) []Action {
-	reply := Message{Kind: MsgAppendReply, From: n.cfg.ID, To: m.From, Term: n.term}
+	reply := Message{Kind: MsgAppendReply, From: n.cfg.ID, To: m.From, Term: n.term, Seq: m.Seq}
 	if m.Term < n.term {
 		return []Action{Send{reply}}
 	}

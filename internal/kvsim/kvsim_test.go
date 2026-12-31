@@ -1,6 +1,7 @@
 package kvsim
 
 import (
+	"github.com/neelmawakar/quorumkv/internal/kv"
 	"os"
 	"strconv"
 	"testing"
@@ -175,5 +176,47 @@ func TestParseBugRoundTrips(t *testing.T) {
 	}
 	if _, err := ParseBug("nope"); err == nil {
 		t.Fatal("unknown bug accepted")
+	}
+}
+
+// Gets that go through ReadIndex, not the log, must still be linearizable
+// under crashes, partitions and loss.
+func TestReadIndexReadsAreLinearizable(t *testing.T) {
+	for _, faults := range []bool{false, true} {
+		n, reads := seeds(100), 0
+		for seed := 1; seed <= n; seed++ {
+			o := Run(Config{Seed: uint64(seed), Faults: faults, ReadIndexReads: true, SnapshotEvery: 10, Intensity: 2})
+			if o.Failed() {
+				t.Fatalf("seed %d faults=%v: lin=%s safety=%v reply=%v state=%v unfinished=%d",
+					seed, faults, o.Lin, o.SafetyErr, o.ReplyErr, o.StateErr, o.Unfinished)
+			}
+			for _, op := range o.History {
+				if c, ok := op.Input.(kv.Command); ok && c.Op == kv.Get && !op.Pending {
+					reads++
+				}
+			}
+		}
+		t.Logf("faults=%v: %d simulations, %d ReadIndex Gets answered, all linearizable", faults, n, reads)
+		if reads == 0 {
+			t.Fatal("no Get was answered by ReadIndex")
+		}
+	}
+}
+
+// A leader that answers without confirming it still leads must be caught.
+func TestUnconfirmedReadsAreCaught(t *testing.T) {
+	n, caught := seeds(80), 0
+	for seed := 1; seed <= n; seed++ {
+		o := Run(Config{Seed: uint64(seed), Faults: true, ReadIndexReads: true, Bug: UnconfirmedReads, Intensity: 5, Keys: 1, OpsPerClient: 30})
+		if o.Lin.Truncated {
+			t.Fatalf("seed %d: the search gave up", seed)
+		}
+		if !o.Lin.OK {
+			caught++
+		}
+	}
+	t.Logf("unconfirmed reads: not linearizable in %d of %d runs", caught, n)
+	if caught == 0 {
+		t.Fatal("the planted bug was never caught")
 	}
 }

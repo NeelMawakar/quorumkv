@@ -141,8 +141,25 @@ type World struct {
 	// SMErr is the first disagreement between servers' state hashes, or a
 	// state machine fed entries out of order.
 	SMErr error
+	reads []ReadResult
 	// Observe, if set, is called after every processed event (used for safety checks).
 	Observe func(w *World)
+}
+
+// ReadResult is a ReadIndex answer a server produced: ReadReady when Failed is
+// false (Index is where the state machine must be), ReadFailed when true.
+type ReadResult struct {
+	Server raft.ID
+	ID     uint64
+	Index  raft.Index
+	Failed bool
+}
+
+// TakeReads returns, and forgets, the read answers produced since the last call.
+func (w *World) TakeReads() []ReadResult {
+	r := w.reads
+	w.reads = nil
+	return r
 }
 
 // NewWorld boots every server and schedules their first tick.
@@ -455,6 +472,10 @@ func (w *World) apply(id raft.ID, s *server, acts []raft.Action) {
 			}
 			s.applied = append(s.applied, es...)
 			s.stream = append(s.stream, Delivery{Entries: raft.CloneEntries(es)})
+		case raft.ReadReady:
+			w.reads = append(w.reads, ReadResult{Server: id, ID: a.ID, Index: a.Index})
+		case raft.ReadFailed:
+			w.reads = append(w.reads, ReadResult{Server: id, ID: a.ID, Failed: true})
 		case raft.Send:
 			// The contract of the core: durable writes come before the sends
 			// that depend on them, so make them stable before anything leaves.

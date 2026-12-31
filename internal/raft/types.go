@@ -70,6 +70,11 @@ type Message struct {
 	MatchIndex Index
 	Hint       Index
 
+	// Seq numbers the leader's broadcast rounds. Followers copy it into their
+	// replies, so the leader knows which of its messages an acknowledgement
+	// answers (see ReadIndex). It means nothing to a follower.
+	Seq uint64
+
 	// InstallSnapshot: the leader's snapshot. Its Data is shared between
 	// copies of the message and must never be modified by anyone.
 	Snapshot Snapshot
@@ -145,10 +150,19 @@ type Compact struct {
 	Data  []byte
 }
 
-func (Tick) isEvent()    {}
-func (Recv) isEvent()    {}
-func (Propose) isEvent() {}
-func (Compact) isEvent() {}
+// ReadIndex asks a leader for a linearizable read that skips the log
+// (Ongaro's thesis, section 6.4). ID is the caller's name for the request. The
+// node answers with ReadReady once it has confirmed, with a round of
+// heartbeats, that it is still the leader and has noted the commit index; or
+// with ReadFailed if it is not the leader or loses leadership first. Calling it
+// again with an ID still waiting is a caller bug.
+type ReadIndex struct{ ID uint64 }
+
+func (Tick) isEvent()      {}
+func (ReadIndex) isEvent() {}
+func (Recv) isEvent()      {}
+func (Propose) isEvent()   {}
+func (Compact) isEvent()   {}
 
 // ChangeConfig asks a leader to move to a new list of servers. It must add or
 // remove exactly one server; see Node.CheckChange for the other conditions. A
@@ -226,6 +240,22 @@ func (s Snapshot) Clone() Snapshot {
 	return s
 }
 
+// ReadReady says the read named ID may now be answered from the state machine
+// once it has applied every entry through Index. The core orders actions, so
+// the Committed actions that bring the machine that far come earlier in the
+// same list or in an earlier one: an environment that applies Committed
+// immediately can answer at once.
+type ReadReady struct {
+	ID    uint64
+	Index Index
+}
+
+// ReadFailed says the read named ID cannot be answered by this node: it is not
+// the leader, or it stopped being one. The caller retries elsewhere.
+type ReadFailed struct{ ID uint64 }
+
+func (ReadReady) isAction()       {}
+func (ReadFailed) isAction()      {}
 func (Send) isAction()            {}
 func (PersistState) isAction()    {}
 func (AppendLog) isAction()       {}

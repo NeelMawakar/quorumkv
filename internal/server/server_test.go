@@ -408,3 +408,85 @@ func TestBadInputIsIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// ask sends one raw request to the server at addr and returns its answer.
+func ask(t *testing.T, addr string, cmd kv.Command) wire.Response {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	wire.WriteFrame(conn, wire.TypeRequest, wire.EncodeRequest(cmd))
+	conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+	_, p, err := wire.ReadFrame(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := wire.DecodeResponse(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestGetsSkipTheLogByDefault(t *testing.T) {
+	c := newCluster(t, 3, nil)
+	cl := c.client()
+	if err := cl.Put(ctxT(t), "a", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	l := c.leader()
+	before := l.Status().CommitIndex
+	for i := 0; i < 20; i++ {
+		if v, ok, err := cl.Get(ctxT(t), "a"); err != nil || !ok || string(v) != "1" {
+			t.Fatalf("get = %q %v %v", v, ok, err)
+		}
+	}
+	if after := l.Status().CommitIndex; after != before {
+		t.Errorf("20 Gets moved the commit index from %d to %d: they went through the log", before, after)
+	}
+}
+
+func TestLogReadsOptionPutsGetsInTheLog(t *testing.T) {
+	c := newCluster(t, 3, func(cfg *Config) { cfg.LogReads = true })
+	cl := c.client()
+	if err := cl.Put(ctxT(t), "a", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	before := c.leader().Status().CommitIndex
+	for i := 0; i < 5; i++ {
+		if _, _, err := cl.Get(ctxT(t), "a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if after := c.leader().Status().CommitIndex; after < before+5 {
+		t.Errorf("commit index %d -> %d, want at least 5 more", before, after)
+	}
+}
+
+func TestFollowerRefusesGetAndLeaderSeesLatestWrite(t *testing.T) {
+	c := newCluster(t, 3, nil)
+	cl := c.client()
+	l := c.leader()
+	var follower *Server
+	for _, s := range c.servers {
+		if s != l {
+			follower = s
+		}
+	}
+	for i := 0; i < 10; i++ {
+		v := []byte(fmt.Sprint(i))
+		if err := cl.Put(ctxT(t), "k", v); err != nil {
+			t.Fatal(err)
+		}
+		// The write is acknowledged, so a read that starts now must see it.
+		r := ask(t, l.Addr(), kv.Command{Client: 99, Seq: uint64(i + 1), Op: kv.Get, Key: "k"})
+		if r.Status != wire.StatusOK || string(r.Result.Value) != string(v) {
+			t.Fatalf("after Put %d the leader answered %+v", i, r)
+		}
+	}
+	if r := ask(t, follower.Addr(), kv.Command{Client: 99, Seq: 50, Op: kv.Get, Key: "k"}); r.Status != wire.StatusNotLeader {
+		t.Fatalf("a follower answered a Get: %+v", r)
+	}
+}
