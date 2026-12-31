@@ -317,6 +317,9 @@ func (n *Node) Step(ev Event) []Action {
 		return n.changeConfig(e.Peers)
 	case ReadIndex:
 		return n.readIndex(e.ID)
+	case CancelRead:
+		n.cancelRead(e.ID)
+		return nil
 	}
 	panic(fmt.Sprintf("raft: unknown event %T", ev))
 }
@@ -561,14 +564,16 @@ func (n *Node) leaseValid() bool {
 }
 
 // LeaseFor returns the longest safe lease, in ticks, for an election timeout
-// when no server's clock runs faster or slower than another's by more than the
-// fraction maxDrift (0.1 means 10%). The leader counts its lease on its own
+// when every server's clock runs within the fraction maxDrift of true time
+// (0.1 means 10%, so two clocks can differ by about 20%). The leader counts its lease on its own
 // clock and a follower its timeout on its own, so in the worst case the
 // leader's clock is slow and the follower's fast. The result is below
 // electionTimeout, the most Config.LeaseTicks accepts, and 0 if the clocks
 // disagree too much for any lease.
 func LeaseFor(electionTimeout int, maxDrift float64) int {
-	return min(int(float64(electionTimeout)*(1-maxDrift)/(1+maxDrift)), electionTimeout-1)
+	// One tick is taken off the timeout: a follower's counter reaches the
+	// timeout one tick sooner than a full timeout after the heartbeat arrived.
+	return int(float64(electionTimeout-1) * (1 - maxDrift) / (1 + maxDrift))
 }
 
 // confirmed reports whether a majority of the configuration has answered round
@@ -581,6 +586,19 @@ func (n *Node) confirmed(round uint64) bool {
 		}
 	}
 	return c >= n.quorum()
+}
+
+// cancelRead forgets a waiting read whose caller gave up. A leader cut off
+// from its followers never steps down by itself, so without this its list
+// would grow with every retry.
+func (n *Node) cancelRead(id uint64) {
+	keep := n.reads[:0]
+	for _, r := range n.reads {
+		if r.id != id {
+			keep = append(keep, r)
+		}
+	}
+	n.reads = keep
 }
 
 // failReads answers every waiting read with ReadFailed; it is called when the
@@ -661,8 +679,10 @@ func (n *Node) recv(m Message) []Action {
 	// With leases on, a server that has heard from a leader within the
 	// shortest possible election timeout must not help depose it, or the
 	// leader's lease would be a lie (thesis, section 6.4.1 and 4.2.3). It
-	// ignores the request without even adopting its term.
-	if m.Kind == MsgVote && n.cfg.LeaseTicks > 0 && n.role == Follower && n.leader != 0 && n.electionElapsed < n.cfg.ElectionTimeout {
+	// ignores the request without even adopting its term. A server that has just
+	// started (n.now counts ticks since then) may have promised a leader before
+	// a crash and has forgotten who, so it keeps quiet for a whole timeout too.
+	if m.Kind == MsgVote && n.cfg.LeaseTicks > 0 && n.role == Follower && ((n.leader != 0 && n.electionElapsed < n.cfg.ElectionTimeout) || n.now < int64(n.cfg.ElectionTimeout)) {
 		return nil
 	}
 	// Pre-vote messages carry a hypothetical term and must never change ours.

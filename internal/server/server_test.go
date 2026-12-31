@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -520,5 +521,31 @@ func TestClockDriftTooLargeIsRejected(t *testing.T) {
 	_, err := Start(Config{ID: 1, Peers: map[raft.ID]string{1: "127.0.0.1:0"}, Dir: t.TempDir(), ClockDrift: 0.95})
 	if err == nil {
 		t.Fatal("a drift that leaves no room for a lease was accepted")
+	}
+}
+
+func TestReadsAreAnsweredWhenTheServerStops(t *testing.T) {
+	c := newCluster(t, 3, nil)
+	l := c.leader()
+	for _, id := range []raft.ID{1, 2, 3} { // cut the leader off: it can no longer confirm anything
+		if c.servers[id] != l {
+			c.stop(id)
+		}
+	}
+	conn, err := net.Dial("tcp", l.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	wire.WriteFrame(conn, wire.TypeRequest, wire.EncodeRequest(kv.Command{Client: 5, Seq: 1, Op: kv.Get, Key: "k"}))
+	time.Sleep(200 * time.Millisecond)
+	l.Close()
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second)) // far below the 3 s request timeout
+	// An answer or a closed connection is fine; waiting out the deadline is not.
+	if _, _, err := wire.ReadFrame(conn); err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			t.Fatalf("a pending read was left hanging when the server closed: %v", err)
+		}
 	}
 }

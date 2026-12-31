@@ -158,11 +158,16 @@ type Compact struct {
 // again with an ID still waiting is a caller bug.
 type ReadIndex struct{ ID uint64 }
 
-func (Tick) isEvent()      {}
-func (ReadIndex) isEvent() {}
-func (Recv) isEvent()      {}
-func (Propose) isEvent()   {}
-func (Compact) isEvent()   {}
+// CancelRead withdraws a ReadIndex request that has not been answered. Nothing
+// is emitted for it afterwards. Unknown IDs are ignored.
+type CancelRead struct{ ID uint64 }
+
+func (CancelRead) isEvent() {}
+func (Tick) isEvent()       {}
+func (ReadIndex) isEvent()  {}
+func (Recv) isEvent()       {}
+func (Propose) isEvent()    {}
+func (Compact) isEvent()    {}
 
 // ChangeConfig asks a leader to move to a new list of servers. It must add or
 // remove exactly one server; see Node.CheckChange for the other conditions. A

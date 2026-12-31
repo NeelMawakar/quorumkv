@@ -282,7 +282,7 @@ func TestLeaseConfigAndLeaseFor(t *testing.T) {
 		et    int
 		drift float64
 		want  int
-	}{{30, 0, 29}, {30, 0.5, 10}, {30, 0.6, 7}, {10, 0.9, 0}, {100, 0.1, 81}} {
+	}{{30, 0, 29}, {30, 0.5, 9}, {30, 0.6, 7}, {10, 0.9, 0}, {10, 0.1, 7}} {
 		if got := LeaseFor(tc.et, tc.drift); got != tc.want {
 			t.Errorf("LeaseFor(%d, %v) = %d, want %d", tc.et, tc.drift, got, tc.want)
 		}
@@ -295,5 +295,34 @@ func TestSteppingDownEndsTheLease(t *testing.T) {
 	n.Step(Recv{Message{Kind: MsgAppend, From: 3, To: 1, Term: n.term + 1}})
 	if r, f := readsIn(n.Step(ReadIndex{ID: 1})); len(r) != 0 || len(f) != 1 {
 		t.Fatal("a deposed leader answered a read")
+	}
+}
+
+func TestRestartedServerKeepsQuietForATimeout(t *testing.T) {
+	// A follower that promised a leader and then crashed remembers nothing, so
+	// for a whole election timeout after starting it must not help depose it.
+	n, _ := New(Config{ID: 2, Peers: []ID{1, 2, 3}, ElectionTimeout: 30, LeaseTicks: 10, Durable: Durable{PersistState: PersistState{Term: 1}}})
+	vote := Recv{Message{Kind: MsgVote, From: 3, To: 2, Term: 2, LastLogIndex: 5, LastLogTerm: 1}}
+	if acts := n.Step(vote); len(acts) != 0 || n.Term() != 1 {
+		t.Fatal("a freshly started server granted a vote")
+	}
+	for i := 0; i < 30; i++ {
+		n.Step(Tick{})
+	}
+	n.Step(vote)
+	if n.Term() != 2 {
+		t.Fatal("after a full timeout the vote request must be handled")
+	}
+}
+
+func TestCancelReadForgetsIt(t *testing.T) {
+	n := readLeader(t, true)
+	n.Step(ReadIndex{ID: 1})
+	n.Step(ReadIndex{ID: 2})
+	n.Step(CancelRead{ID: 1})
+	n.Step(CancelRead{ID: 99}) // unknown: ignored
+	r, _ := readsIn(hbAck(n, 3, 1))
+	if len(r) != 1 || r[0].ID != 2 || len(n.reads) != 0 {
+		t.Fatalf("got %+v, %d left", r, len(n.reads))
 	}
 }

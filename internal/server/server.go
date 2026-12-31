@@ -62,8 +62,8 @@ type Config struct {
 	RequestTimeout time.Duration
 	// ClockDrift, if positive, turns on lease reads: the leader answers a Get
 	// with no round of messages while a majority has answered a heartbeat
-	// recently. It is the largest fraction by which any two servers' clocks
-	// may differ in speed; the lease is sized from it by raft.LeaseFor, and
+	// recently. It is the largest fraction by which any server's clock may
+	// run fast or slow compared with true time; the lease is sized from it by raft.LeaseFor, and
 	// safety depends on it being true. Zero (the default) keeps leases off.
 	ClockDrift float64
 	// LogReads sends every Get through the log like a write. By default a Get
@@ -354,6 +354,11 @@ func (s *Server) propose(r *request) {
 // commit later; the client retries it with the same sequence number and the
 // session table makes that safe.
 func (s *Server) failAll(st wire.Status) {
+	for id, w := range s.reads {
+		w.reply <- wire.Response{Client: w.cmd.Client, Seq: w.cmd.Seq, Status: st, Leader: s.leaderAddr()}
+		delete(s.reads, id)
+		s.node.Step(raft.CancelRead{ID: id})
+	}
 	for k, ws := range s.waiters {
 		for _, w := range ws {
 			w.reply <- wire.Response{Client: k.client, Seq: k.seq, Status: st, Leader: s.leaderAddr()}
@@ -367,6 +372,7 @@ func (s *Server) sweepWaiters() {
 	for id, w := range s.reads {
 		if !now.Before(w.deadline) {
 			delete(s.reads, id) // the client has already been told to retry
+			s.node.Step(raft.CancelRead{ID: id})
 		}
 	}
 	for k, ws := range s.waiters {
