@@ -30,6 +30,13 @@ type Config struct {
 	HeartbeatInterval int
 	// MaxBatch caps the entries in one Append message. Default 64.
 	MaxBatch int
+	// LeaseTicks, if positive, lets a leader answer ReadIndex requests at once
+	// while it has heard from a majority within that many ticks of its own
+	// clock, and makes servers refuse to vote while they still hear a leader.
+	// It must be below ElectionTimeout, and below ElectionTimeout*(1-e)/(1+e)
+	// for the largest relative clock-rate error e between any two servers (see
+	// LeaseFor). Zero turns leases off: every read costs a round.
+	LeaseTicks int
 	// Rand returns a number in [0, n). The core has no random source of its
 	// own; the environment injects one so runs stay reproducible. If nil the
 	// timeout is always ElectionTimeout.
@@ -62,6 +69,13 @@ type Node struct {
 	round uint64
 	acked map[ID]uint64
 	reads []pendingRead
+	// now counts this node's ticks: its own clock, which is all a lease may
+	// use. roundAt[r] is now when round r began; heard[p] is the start of the
+	// newest round p has answered, which is when p last followed us for sure.
+	now     int64
+	roundAt map[uint64]int64
+	heard   map[ID]int64
+	prune   int
 
 	electionElapsed  int
 	electionTimeout  int
@@ -114,6 +128,9 @@ func New(cfg Config) (*Node, error) {
 	}
 	if cfg.HeartbeatInterval < 1 || cfg.ElectionTimeout < 2*cfg.HeartbeatInterval {
 		return nil, fmt.Errorf("raft: need ElectionTimeout >= 2*HeartbeatInterval >= 2, got %d and %d", cfg.ElectionTimeout, cfg.HeartbeatInterval)
+	}
+	if cfg.LeaseTicks < 0 || cfg.LeaseTicks >= cfg.ElectionTimeout {
+		return nil, fmt.Errorf("raft: LeaseTicks must be in [0, ElectionTimeout), got %d", cfg.LeaseTicks)
 	}
 	if cfg.MaxBatch == 0 {
 		cfg.MaxBatch = 64
@@ -300,6 +317,9 @@ func (n *Node) Step(ev Event) []Action {
 		return n.changeConfig(e.Peers)
 	case ReadIndex:
 		return n.readIndex(e.ID)
+	case CancelRead:
+		n.cancelRead(e.ID)
+		return nil
 	}
 	panic(fmt.Sprintf("raft: unknown event %T", ev))
 }
@@ -339,6 +359,7 @@ func (n *Node) logEntry(i Index) (Entry, bool) {
 }
 
 func (n *Node) tick() []Action {
+	n.now++
 	if n.role == Leader {
 		for _, p := range n.members {
 			if n.snapWait[p] > 0 {
@@ -400,6 +421,7 @@ func (n *Node) becomeLeader() []Action {
 	n.heartbeatElapsed = 0
 	n.nextIndex, n.matchIndex, n.snapWait = map[ID]Index{}, map[ID]Index{}, map[ID]int{}
 	n.round, n.acked, n.reads = 0, map[ID]uint64{}, nil
+	n.roundAt, n.heard, n.prune = map[uint64]int64{}, map[ID]int64{}, 1024
 	for _, p := range n.members {
 		n.nextIndex[p] = n.log.LastIndex() + 1
 	}
@@ -478,6 +500,9 @@ func (n *Node) readIndex(id uint64) []Action {
 	if n.role != Leader {
 		return []Action{ReadFailed{ID: id}}
 	}
+	if n.leaseValid() {
+		return []Action{ReadReady{ID: id, Index: n.commitIndex, Lease: true}}
+	}
 	n.reads = append(n.reads, pendingRead{id: id})
 	return n.serviceReads()
 }
@@ -517,6 +542,40 @@ func (n *Node) releaseReads(out *[]Action) []pendingRead {
 	return keep
 }
 
+// leaseValid reports whether this leader may answer a read without a round.
+// A lease is a promise from followers: each one that answered a message sent
+// at our tick t will not help elect anyone else before its own election
+// timeout has run out, so until t+LeaseTicks (on our clock) no other leader
+// can have been chosen by that follower. If a majority, counting ourselves,
+// made that promise recently, no one can have been elected since, so nothing
+// newer than our commit index has been acknowledged. We also need an entry of
+// our own term committed, or our commit index may lag behind.
+func (n *Node) leaseValid() bool {
+	if n.cfg.LeaseTicks == 0 || n.role != Leader || n.commitIndex < n.termStart {
+		return false
+	}
+	c := 0
+	for _, p := range n.members {
+		if t, ok := n.heard[p]; p == n.cfg.ID || (ok && n.now-t < int64(n.cfg.LeaseTicks)) {
+			c++
+		}
+	}
+	return c >= n.quorum()
+}
+
+// LeaseFor returns the longest safe lease, in ticks, for an election timeout
+// when every server's clock runs within the fraction maxDrift of true time
+// (0.1 means 10%, so two clocks can differ by about 20%). The leader counts its lease on its own
+// clock and a follower its timeout on its own, so in the worst case the
+// leader's clock is slow and the follower's fast. The result is below
+// electionTimeout, the most Config.LeaseTicks accepts, and 0 if the clocks
+// disagree too much for any lease.
+func LeaseFor(electionTimeout int, maxDrift float64) int {
+	// One tick is taken off the timeout: a follower's counter reaches the
+	// timeout one tick sooner than a full timeout after the heartbeat arrived.
+	return int(float64(electionTimeout-1) * (1 - maxDrift) / (1 + maxDrift))
+}
+
 // confirmed reports whether a majority of the configuration has answered round
 // or a later one. This server always counts for itself.
 func (n *Node) confirmed(round uint64) bool {
@@ -527,6 +586,19 @@ func (n *Node) confirmed(round uint64) bool {
 		}
 	}
 	return c >= n.quorum()
+}
+
+// cancelRead forgets a waiting read whose caller gave up. A leader cut off
+// from its followers never steps down by itself, so without this its list
+// would grow with every retry.
+func (n *Node) cancelRead(id uint64) {
+	keep := n.reads[:0]
+	for _, r := range n.reads {
+		if r.id != id {
+			keep = append(keep, r)
+		}
+	}
+	n.reads = keep
 }
 
 // failReads answers every waiting read with ReadFailed; it is called when the
@@ -542,6 +614,17 @@ func (n *Node) failReads() []Action {
 
 func (n *Node) replicateAll() []Action {
 	n.round++ // every broadcast is a new round, so an answer says which one it saw
+	if n.cfg.LeaseTicks > 0 {
+		n.roundAt[n.round] = n.now
+		if len(n.roundAt) > n.prune { // forget rounds too old to extend any lease; double the limit if none were
+			for r, t := range n.roundAt {
+				if n.now-t >= int64(n.cfg.LeaseTicks) {
+					delete(n.roundAt, r)
+				}
+			}
+			n.prune = max(1024, 2*len(n.roundAt))
+		}
+	}
 	var out []Action
 	for _, p := range n.members {
 		if p != n.cfg.ID {
@@ -591,6 +674,15 @@ func (n *Node) recv(m Message) []Action {
 	// A server outside our configuration cannot disturb us: no vote request
 	// of its, real or pre, may even move our term (thesis, section 4.2.3).
 	if (m.Kind == MsgVote || m.Kind == MsgPreVote) && !n.isMember(m.From) {
+		return nil
+	}
+	// With leases on, a server that has heard from a leader within the
+	// shortest possible election timeout must not help depose it, or the
+	// leader's lease would be a lie (thesis, section 6.4.1 and 4.2.3). It
+	// ignores the request without even adopting its term. A server that has just
+	// started (n.now counts ticks since then) may have promised a leader before
+	// a crash and has forgotten who, so it keeps quiet for a whole timeout too.
+	if m.Kind == MsgVote && n.cfg.LeaseTicks > 0 && n.role == Follower && ((n.leader != 0 && n.electionElapsed < n.cfg.ElectionTimeout) || n.now < int64(n.cfg.ElectionTimeout)) {
 		return nil
 	}
 	// Pre-vote messages carry a hypothetical term and must never change ours.
@@ -749,6 +841,11 @@ func (n *Node) handleAppendReply(m Message) []Action {
 	acked := m.Seq > n.acked[p] && m.Seq <= n.round
 	if acked {
 		n.acked[p] = m.Seq
+		if t, ok := n.roundAt[m.Seq]; ok {
+			if old, seen := n.heard[p]; !seen || t > old {
+				n.heard[p] = t
+			}
+		}
 	}
 	if m.Granted {
 		if m.MatchIndex <= n.matchIndex[p] {

@@ -42,10 +42,14 @@ const (
 	// answers a Get from its own state at once, skipping the round of
 	// heartbeats that proves nobody newer has taken over.
 	UnconfirmedReads
+	// UnsafeLease: with Lease on, the lease is one tick short of the election
+	// timeout, as if the clocks never disagreed. When they do, a deposed
+	// leader keeps answering from its lease after a new leader has written.
+	UnsafeLease
 )
 
 func (b Bug) String() string {
-	return [...]string{"none", "no-sessions", "local-reads", "early-ack", "no-sync", "snapshot-no-sessions", "unconfirmed-reads"}[b]
+	return [...]string{"none", "no-sessions", "local-reads", "early-ack", "no-sync", "snapshot-no-sessions", "unconfirmed-reads", "unsafe-lease"}[b]
 }
 
 // Config describes one run. Zero fields take the default shown.
@@ -64,7 +68,20 @@ type Config struct {
 	SnapshotEvery int
 	// ReadIndexReads sends Gets through raft.ReadIndex instead of the log.
 	ReadIndexReads bool
-	Bug            Bug
+	// CutLeaders isolates the current leader from everyone else for 90 ticks
+	// out of every 150, so that a deposed leader that does not know it yet
+	// exists often enough to test reads against.
+	CutLeaders bool
+	// ElectionTicks is the Raft election timeout (default 10).
+	ElectionTicks int
+	// Lease lets leaders answer ReadIndex Gets from a lease sized by
+	// raft.LeaseFor(ElectionTicks, Drift). Implies ReadIndexReads.
+	Lease bool
+	// Drift is the largest relative clock-rate error (0.2 means 20%). At every
+	// tick each server that believes it leads runs at 1-Drift and every other
+	// one at 1+Drift, the worst case for a lease.
+	Drift float64
+	Bug   Bug
 	// Record keeps a structured timeline of the run (Outcome.Timeline) for the
 	// replay viewer. It does not change the run: TraceDigest stays the same.
 	Record bool
@@ -72,6 +89,8 @@ type Config struct {
 
 // Outcome is everything a run produced.
 type Outcome struct {
+	LeaseReads  int // Gets answered from a lease, with no round of messages
+	RoundReads  int // Gets answered after a heartbeat round
 	History     []lin.Op
 	Lin         lin.Result
 	SafetyErr   error // a Raft safety property failed (checked after every step)
@@ -148,6 +167,22 @@ func Run(cfg Config) Outcome {
 	if cfg.Intensity == 0 {
 		cfg.Intensity = 1
 	}
+	if cfg.ElectionTicks == 0 {
+		cfg.ElectionTicks = 10
+	}
+	if cfg.Lease {
+		cfg.ReadIndexReads = true
+	}
+	leaseTicks := 0
+	if cfg.Lease {
+		leaseTicks = raft.LeaseFor(cfg.ElectionTicks, cfg.Drift)
+		if cfg.Bug == UnsafeLease {
+			leaseTicks = cfg.ElectionTicks - 1
+		}
+		if leaseTicks < 1 {
+			panic("kvsim: drift leaves no room for a lease")
+		}
+	}
 	if cfg.RetryAfter == 0 {
 		cfg.RetryAfter = 10
 	}
@@ -162,7 +197,7 @@ func Run(cfg Config) Outcome {
 	factory := func(id raft.ID, d raft.Durable) sim.Process {
 		incarnation[id]++
 		rr := rand.New(rand.NewPCG(cfg.Seed^uint64(id)<<32, incarnation[id]))
-		n, err := raft.New(raft.Config{ID: id, Peers: ids, Durable: d, Rand: rr.IntN})
+		n, err := raft.New(raft.Config{ID: id, Peers: ids, Durable: d, Rand: rr.IntN, ElectionTimeout: cfg.ElectionTicks, LeaseTicks: leaseTicks})
 		if err != nil {
 			panic(err)
 		}
@@ -172,7 +207,15 @@ func Run(cfg Config) Outcome {
 	if cfg.Faults {
 		drop = 0.1
 	}
-	w, err := sim.NewWorld(sim.Options{Seed: cfg.Seed, IDs: ids, New: factory, MinDelay: 1, MaxDelay: 3,
+	var rates map[raft.ID]float64
+	if cfg.Drift > 0 {
+		rates = map[raft.ID]float64{}
+
+		for _, id := range ids {
+			rates[id] = 1 + cfg.Drift
+		}
+	}
+	w, err := sim.NewWorld(sim.Options{ClockRate: rates, Seed: cfg.Seed, IDs: ids, New: factory, MinDelay: 1, MaxDelay: 3,
 		DropRate: drop, DupRate: 0.05, NoSync: cfg.Bug == NoSync, ExternalState: true, Timeline: cfg.Record})
 	if err != nil {
 		panic(err)
@@ -205,6 +248,10 @@ func Run(cfg Config) Outcome {
 		if cfg.Faults && tick < cfg.ChaosTicks {
 			r.chaos(rng)
 		}
+		if cfg.CutLeaders {
+			r.cutLeader(tick)
+		}
+		r.adversarialClocks(rates)
 		for _, c := range clients {
 			r.drive(c, rng)
 		}
@@ -258,6 +305,40 @@ func (r *runner) chaos(rng *rand.Rand) {
 		rng.Shuffle(len(ids), func(i, j int) { ids[i], ids[j] = ids[j], ids[i] })
 		r.w.Partition(ids[:len(ids)/2], ids[len(ids)/2:])
 	case x == 9:
+		r.w.Heal()
+	}
+}
+
+// adversarialClocks sets the worst case for a lease at every tick: whoever
+// believes it leads has a slow clock (1-Drift), everyone else a fast one
+// (1+Drift). Rates stay within the bound the lease was sized for.
+func (r *runner) adversarialClocks(rates map[raft.ID]float64) {
+	if rates == nil {
+		return
+	}
+	for _, id := range r.w.IDs() {
+		rates[id] = 1 + r.cfg.Drift
+	}
+	for _, id := range r.leaders() {
+		rates[id] = 1 - r.cfg.Drift
+	}
+}
+
+// cutLeader runs a fixed cycle: at tick 20 of each 150, cut whoever leads off
+// from the other servers; at tick 110, heal.
+func (r *runner) cutLeader(tick int) {
+	switch tick % 150 {
+	case 20:
+		if ls := r.leaders(); len(ls) > 0 {
+			var rest []raft.ID
+			for _, id := range r.w.IDs() {
+				if id != ls[0] {
+					rest = append(rest, id)
+				}
+			}
+			r.w.Partition([]raft.ID{ls[0]}, rest)
+		}
+	case 110:
 		r.w.Heal()
 	}
 }
@@ -427,6 +508,11 @@ func (r *runner) serveReads() {
 		}
 		q.index, q.ready = a.Index, true
 		r.reads[a.ID] = q
+		if a.Lease {
+			r.out.LeaseReads++
+		} else {
+			r.out.RoundReads++
+		}
 	}
 	toks := make([]uint64, 0, len(r.reads))
 	for tok := range r.reads {
@@ -511,10 +597,10 @@ var Model = lin.Model{
 
 // ParseBug turns a name printed by Bug.String back into the bug.
 func ParseBug(name string) (Bug, error) {
-	for b := Bug(0); b <= UnconfirmedReads; b++ {
+	for b := Bug(0); b <= UnsafeLease; b++ {
 		if b.String() == name {
 			return b, nil
 		}
 	}
-	return 0, fmt.Errorf("unknown bug %q (want none, no-sessions, local-reads, early-ack, no-sync or snapshot-no-sessions or unconfirmed-reads)", name)
+	return 0, fmt.Errorf("unknown bug %q (want none, no-sessions, local-reads, early-ack, no-sync or snapshot-no-sessions, unconfirmed-reads or unsafe-lease)", name)
 }

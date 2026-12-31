@@ -16,6 +16,7 @@
 package server
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -59,6 +60,12 @@ type Config struct {
 	// RequestTimeout is how long a client waits for its command to commit
 	// before being told to retry. Default 5s.
 	RequestTimeout time.Duration
+	// ClockDrift, if positive, turns on lease reads: the leader answers a Get
+	// with no round of messages while a majority has answered a heartbeat
+	// recently. It is the largest fraction by which any server's clock may
+	// run fast or slow compared with true time; the lease is sized from it by raft.LeaseFor, and
+	// safety depends on it being true. Zero (the default) keeps leases off.
+	ClockDrift float64
 	// LogReads sends every Get through the log like a write. By default a Get
 	// uses ReadIndex: it skips the log and costs one round of heartbeats.
 	LogReads bool
@@ -192,7 +199,14 @@ func Start(cfg Config) (*Server, error) {
 		ids = append(ids, id)
 	}
 	rng := rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(cfg.ID)<<32))
-	s.node, err = raft.New(raft.Config{ID: cfg.ID, Peers: ids, Durable: d,
+	lease := 0
+	if cfg.ClockDrift > 0 {
+		et := cmp.Or(cfg.ElectionTicks, 10) // the core's default
+		if lease = raft.LeaseFor(et, cfg.ClockDrift); lease < 1 {
+			return fail(fmt.Errorf("server: clock drift %v leaves no room for a lease with %d election ticks", cfg.ClockDrift, et))
+		}
+	}
+	s.node, err = raft.New(raft.Config{ID: cfg.ID, Peers: ids, Durable: d, LeaseTicks: lease,
 		ElectionTimeout: cfg.ElectionTicks, HeartbeatInterval: cfg.HeartbeatTicks, Rand: rng.Intn})
 	if err != nil {
 		return fail(err)
@@ -340,6 +354,11 @@ func (s *Server) propose(r *request) {
 // commit later; the client retries it with the same sequence number and the
 // session table makes that safe.
 func (s *Server) failAll(st wire.Status) {
+	for id, w := range s.reads {
+		w.reply <- wire.Response{Client: w.cmd.Client, Seq: w.cmd.Seq, Status: st, Leader: s.leaderAddr()}
+		delete(s.reads, id)
+		s.node.Step(raft.CancelRead{ID: id})
+	}
 	for k, ws := range s.waiters {
 		for _, w := range ws {
 			w.reply <- wire.Response{Client: k.client, Seq: k.seq, Status: st, Leader: s.leaderAddr()}
@@ -353,6 +372,7 @@ func (s *Server) sweepWaiters() {
 	for id, w := range s.reads {
 		if !now.Before(w.deadline) {
 			delete(s.reads, id) // the client has already been told to retry
+			s.node.Step(raft.CancelRead{ID: id})
 		}
 	}
 	for k, ws := range s.waiters {

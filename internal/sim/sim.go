@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"math/rand/v2"
 	"sort"
 
@@ -60,6 +61,12 @@ type Options struct {
 	// NoSync is a planted bug for testing the checkers: servers acknowledge
 	// without syncing their log. It must make the safety checks fail.
 	NoSync bool
+	// ClockRate gives a server a clock that runs at this many ticks per unit
+	// of virtual time (default 1 for every server, which leaves runs exactly
+	// as they were). A server with rate 0.8 takes 25% longer between ticks:
+	// its timeouts, heartbeats and leases all stretch with it. Rates must be
+	// positive. The simulator's own time stays true; only Tick events drift.
+	ClockRate map[raft.ID]float64
 	// Timeline records a structured account of the run for the replay viewer
 	// (World.Timeline). It does not change the run.
 	Timeline bool
@@ -112,12 +119,14 @@ type smState struct {
 }
 
 type server struct {
+	id          raft.ID
 	proc        Process
 	synced      []byte       // bytes of the simulated WAL file that survive any crash
 	pending     []byte       // written but not yet synced: a crash keeps only part of it
 	stream      []Delivery   // everything the state machine was given, across restarts
 	applied     []raft.Entry // entries given since the last start or snapshot load
 	appliedBase raft.Index   // the index the state was at before applied[0]
+	clock       float64      // virtual time of this server's latest tick, kept fractional so slow drift is not rounded away
 	sm          smState
 	snapIndex   raft.Index // index of the newest snapshot this server saved
 	up          bool
@@ -153,6 +162,7 @@ type ReadResult struct {
 	ID     uint64
 	Index  raft.Index
 	Failed bool
+	Lease  bool // the leader answered from its lease
 }
 
 // TakeReads returns, and forgets, the read answers produced since the last call.
@@ -169,6 +179,11 @@ func NewWorld(o Options) (*World, error) {
 	}
 	if o.MinDelay < 1 || o.MaxDelay < o.MinDelay {
 		return nil, fmt.Errorf("sim: need 1 <= MinDelay <= MaxDelay, got %d..%d", o.MinDelay, o.MaxDelay)
+	}
+	for id, r := range o.ClockRate {
+		if !(r > 0) || r > 100 {
+			return nil, fmt.Errorf("sim: clock rate of server %d must be in (0, 100], got %v", id, r)
+		}
 	}
 	if o.DropRate < 0 || o.DropRate > 1 || o.DupRate < 0 || o.DupRate > 1 {
 		return nil, fmt.Errorf("sim: rates must be in [0,1]")
@@ -187,12 +202,26 @@ func NewWorld(o Options) (*World, error) {
 		w.tl = &Timeline{Servers: append([]raft.ID(nil), w.ids...)}
 	}
 	for _, id := range w.ids {
-		w.servers[id] = &server{proc: o.New(id, raft.Durable{}), up: true, synced: append([]byte(nil), wal.Header...)}
+		w.servers[id] = &server{id: id, proc: o.New(id, raft.Durable{}), up: true, synced: append([]byte(nil), wal.Header...)}
 		w.begin(w.servers[id], raft.Snapshot{})
-		w.schedule(item{at: 1, to: id, tick: true})
+		w.schedule(item{at: w.nextTick(w.servers[id]), to: id, tick: true})
 	}
 	w.snap()
 	return w, nil
+}
+
+// nextTick returns when s's next tick happens. With the default clock that is
+// one unit from now. Otherwise the server's clock advances 1/rate units per
+// tick from where it was, and the tick happens at that time rounded to a whole
+// unit. The rate may be changed between ticks (the map is read each time).
+func (w *World) nextTick(s *server) int64 {
+	rate := w.opt.ClockRate[s.id]
+	if rate == 0 || rate == 1 {
+		s.clock = float64(w.now + 1)
+		return w.now + 1
+	}
+	s.clock = max(s.clock, float64(w.now)) + 1/rate
+	return max(w.now, int64(math.Round(s.clock)))
 }
 
 // Now is the current virtual time.
@@ -391,7 +420,7 @@ func (w *World) Restart(id raft.ID) {
 	s.up, s.proc = true, w.opt.New(id, d)
 	w.begin(s, d.Snapshot)
 	w.log("restart %d term=%d vote=%d snapshot=%d log=%d", id, d.Term, d.VotedFor, d.Snapshot.Index, len(d.Log))
-	w.schedule(item{at: w.now + 1, to: id, tick: true})
+	w.schedule(item{at: w.nextTick(s), to: id, tick: true})
 	w.emit(Event{Kind: "restart", To: id, Detail: fmt.Sprintf("term %d, log %d", d.Term, len(d.Log))})
 	w.snap()
 }
@@ -415,7 +444,7 @@ func (w *World) step(limit int64) bool {
 		var ev raft.Event
 		if it.tick {
 			ev = raft.Tick{}
-			w.schedule(item{at: w.now + 1, to: it.to, tick: true})
+			w.schedule(item{at: w.nextTick(s), to: it.to, tick: true})
 		} else {
 			if !w.connected(it.msg.From, it.to) {
 				w.log("drop(partition) %s %d->%d", it.msg.Kind, it.msg.From, it.to)
@@ -473,7 +502,7 @@ func (w *World) apply(id raft.ID, s *server, acts []raft.Action) {
 			s.applied = append(s.applied, es...)
 			s.stream = append(s.stream, Delivery{Entries: raft.CloneEntries(es)})
 		case raft.ReadReady:
-			w.reads = append(w.reads, ReadResult{Server: id, ID: a.ID, Index: a.Index})
+			w.reads = append(w.reads, ReadResult{Server: id, ID: a.ID, Index: a.Index, Lease: a.Lease})
 		case raft.ReadFailed:
 			w.reads = append(w.reads, ReadResult{Server: id, ID: a.ID, Failed: true})
 		case raft.Send:
