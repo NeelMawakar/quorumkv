@@ -21,7 +21,7 @@ Work goes in order. Each item ships with tests and documentation. Version 1 is c
 
 Target: January 5. Version 1 is one Raft group with everything in memory. Version 2 grows it into a sharded database with transactions. Every item is checked in the simulator, with planted bugs that the checks must catch.
 
-- [ ] **Fast reads.** (ReadIndex done and merged; leases and drifting clocks still to do.) Linearizable reads that skip the log, first by confirming leadership (ReadIndex), then with leases. The simulator gains drifting clocks, and must catch a lease that trusts them too much.
+- [x] **Fast reads.** Linearizable reads that skip the log, first by confirming leadership (ReadIndex), then with leases. The simulator gains drifting clocks, and must catch a lease that trusts them too much.
 - [ ] **Batching and pipelining.** Group many commands into one disk sync and send without waiting for each reply. Throughput and latency before and after.
 - [ ] **Online membership.** Add and remove servers of a running cluster from the command line. New servers catch up as non-voting learners first.
 - [ ] **Chunked snapshots.** Send large snapshots in pieces and resume after a lost connection or a change of leader.

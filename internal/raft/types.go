@@ -248,6 +248,7 @@ func (s Snapshot) Clone() Snapshot {
 type ReadReady struct {
 	ID    uint64
 	Index Index
+	Lease bool // answered from the leader's lease, with no round of messages
 }
 
 // ReadFailed says the read named ID cannot be answered by this node: it is not

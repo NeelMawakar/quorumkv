@@ -220,3 +220,58 @@ func TestUnconfirmedReadsAreCaught(t *testing.T) {
 		t.Fatal("the planted bug was never caught")
 	}
 }
+
+// leaseConfig is a run whose clocks differ by up to 60% (a lease of 7 ticks
+// against an election timeout of 30), in which the leader is cut off from the
+// others for 90 ticks in every 150, so there are deposed leaders to ask.
+func leaseConfig(bug Bug) Config {
+	return Config{Lease: true, CutLeaders: true, Drift: 0.6, ElectionTicks: 30, Keys: 1, Clients: 6, OpsPerClient: 40, Bug: bug}
+}
+
+func TestLeaseReadsAreLinearizableDespiteDriftingClocks(t *testing.T) {
+	n, lease, round := seeds(60), 0, 0
+	for seed := 1; seed <= n; seed++ {
+		cfg := leaseConfig(NoBug)
+		cfg.Faults, cfg.Intensity = seed%2 == 0, 3 // every other run adds crashes, loss and random partitions
+		o := Run(withSeed(cfg, seed))
+		if o.Failed() {
+			t.Fatalf("seed %d: lin=%s safety=%v reply=%v state=%v unfinished=%d", seed, o.Lin, o.SafetyErr, o.ReplyErr, o.StateErr, o.Unfinished)
+		}
+		lease, round = lease+o.LeaseReads, round+o.RoundReads
+	}
+	t.Logf("%d simulations: %d Gets answered from a lease, %d after a round; all linearizable", n, lease, round)
+	if lease == 0 || round == 0 {
+		t.Fatalf("both read paths must be used, got %d lease and %d round reads", lease, round)
+	}
+}
+
+// A lease as long as the election timeout assumes clocks agree. With drifting
+// clocks a deposed leader keeps answering and the checker must see it.
+func TestLeaseThatTrustsClocksIsCaught(t *testing.T) {
+	n, caught := seeds(60), 0
+	for seed := 1; seed <= n; seed++ {
+		o := Run(withSeed(leaseConfig(UnsafeLease), seed))
+		if o.Lin.Truncated {
+			t.Fatalf("seed %d: the search gave up", seed)
+		}
+		if !o.Lin.OK {
+			caught++
+		}
+	}
+	t.Logf("unsafe lease: not linearizable in %d of %d runs", caught, n)
+	if caught == 0 {
+		t.Fatal("the planted bug was never caught")
+	}
+}
+
+// The same long lease on clocks that agree is harmless: the bug is the
+// assumption, not the lease.
+func TestLongLeaseIsFineWhenClocksAgree(t *testing.T) {
+	for seed := 1; seed <= seeds(30); seed++ {
+		cfg := leaseConfig(UnsafeLease)
+		cfg.Drift = 0 // clocks agree; LeaseFor is the whole timeout and the bug makes it one tick short of it
+		if o := Run(withSeed(cfg, seed)); o.Failed() {
+			t.Fatalf("seed %d failed with agreeing clocks: lin=%s safety=%v", seed, o.Lin, o.SafetyErr)
+		}
+	}
+}

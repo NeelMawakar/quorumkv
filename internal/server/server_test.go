@@ -490,3 +490,35 @@ func TestFollowerRefusesGetAndLeaderSeesLatestWrite(t *testing.T) {
 		t.Fatalf("a follower answered a Get: %+v", r)
 	}
 }
+
+func TestLeaseReadsAnswerWithoutARoundAndStayCorrect(t *testing.T) {
+	c := newCluster(t, 3, func(cfg *Config) { cfg.ClockDrift = 0.2; cfg.ElectionTicks = 20 })
+	cl := c.client()
+	l := c.leader()
+	for i := 0; i < 20; i++ {
+		v := []byte(fmt.Sprint(i))
+		if err := cl.Put(ctxT(t), "k", v); err != nil {
+			t.Fatal(err)
+		}
+		got, ok, err := cl.Get(ctxT(t), "k")
+		if err != nil || !ok || string(got) != string(v) {
+			t.Fatalf("after Put %d, Get = %q %v %v", i, got, ok, err)
+		}
+	}
+	before := l.Status().CommitIndex
+	for i := 0; i < 20; i++ {
+		if _, _, err := cl.Get(ctxT(t), "k"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if l.Status().CommitIndex != before {
+		t.Error("Gets changed the commit index")
+	}
+}
+
+func TestClockDriftTooLargeIsRejected(t *testing.T) {
+	_, err := Start(Config{ID: 1, Peers: map[raft.ID]string{1: "127.0.0.1:0"}, Dir: t.TempDir(), ClockDrift: 0.95})
+	if err == nil {
+		t.Fatal("a drift that leaves no room for a lease was accepted")
+	}
+}

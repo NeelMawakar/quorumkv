@@ -39,6 +39,7 @@ func runServer(args []string) error {
 	dir := fs.String("data", "", "directory for the write-ahead log")
 	tick := fs.Duration("tick", 50*time.Millisecond, "length of one logical time unit; elections take 10-20 ticks")
 	snap := fs.Int("snapshot-every", 1000, "applied entries between snapshots (negative disables)")
+	drift := fs.Float64("clock-drift", 0, "enable lease reads, assuming clocks of any two servers differ in speed by at most this fraction (0.1 = 10%); 0 keeps every read at one heartbeat round")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -50,7 +51,7 @@ func runServer(args []string) error {
 		return fmt.Errorf("-id and -data are required")
 	}
 	logger := log.New(os.Stderr, fmt.Sprintf("[server %d] ", *id), log.Ltime|log.Lmicroseconds)
-	s, err := server.Start(server.Config{ID: raft.ID(*id), Peers: p, Dir: *dir, Tick: *tick, SnapshotEvery: *snap, Logf: logger.Printf})
+	s, err := server.Start(server.Config{ID: raft.ID(*id), Peers: p, Dir: *dir, Tick: *tick, SnapshotEvery: *snap, ClockDrift: *drift, Logf: logger.Printf})
 	if err != nil {
 		return err
 	}
